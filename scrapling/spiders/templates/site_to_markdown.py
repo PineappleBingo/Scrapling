@@ -1,4 +1,4 @@
-"""Site-to-Markdown template spider for building RAG/LLM ingestion pipelines."""
+"""Content template spider for building RAG/LLM ingestion pipelines."""
 
 from re import sub as re_sub
 from hashlib import sha1
@@ -24,10 +24,10 @@ if TYPE_CHECKING:
     from scrapling.engines.toolbelt.custom import Response
 
 
-__all__ = ["SiteToMarkdownSpider"]
+__all__ = ["ContentSpider", "SiteToMarkdownSpider"]
 
 
-class SiteToMarkdownSpider(CrawlSpider):
+class ContentSpider(CrawlSpider):
     """A spider that crawls a website and converts every page to clean, LLM-ready Markdown.
 
     Yields one item per page with `url`, `title`, and `markdown` keys, and when `output_dir` is set, it also
@@ -84,10 +84,16 @@ class SiteToMarkdownSpider(CrawlSpider):
         return item
 
     def _filename_for(self, url: str) -> str:
-        """Build a unique filesystem-safe name from the URL, suffixing a hash on collisions."""
+        """Build a unique filesystem-safe name from the URL, suffixing a hash on collisions.
+
+        Names are compared case-insensitively, as `/About` and `/about` are the same file on Windows and macOS.
+        """
         parsed = urlparse(url)
         name = re_sub(r"[^A-Za-z0-9._-]+", "-", f"{parsed.netloc}{parsed.path}".strip("/")).strip("-")[:150] or "index"
-        if name in self._used_names:
+        if name.casefold() in self._used_names:
             name = f"{name}-{sha1(url.encode(), usedforsecurity=False).hexdigest()[:8]}"
-        self._used_names.add(name)
+        self._used_names.add(name.casefold())
         return name
+
+
+SiteToMarkdownSpider = ContentSpider

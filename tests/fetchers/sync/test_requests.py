@@ -2,8 +2,7 @@ import pytest
 import pytest_httpbin
 
 from scrapling import Fetcher
-
-Fetcher.adaptive = True
+from scrapling.fetchers import FetcherSession
 
 
 @pytest.fixture
@@ -19,9 +18,10 @@ def _reset_fetcher_config():
 
 @pytest_httpbin.use_class_based_httpbin
 class TestFetcher:
-    @pytest.fixture(scope="class")
-    def fetcher(self):
+    @pytest.fixture
+    def fetcher(self, monkeypatch):
         """Fixture to create a Fetcher instance for the entire test class"""
+        monkeypatch.setattr(Fetcher, "adaptive", True)
         return Fetcher
 
     @pytest.fixture(autouse=True)
@@ -41,6 +41,18 @@ class TestFetcher:
         assert fetcher.get(self.status_200).status == 200
         assert fetcher.get(self.status_404).status == 404
         assert fetcher.get(self.status_501).status == 501
+
+    def test_relocate_selected_element(self, fetcher):
+        page = fetcher.get(self.html_url)
+        heading = page.css("h1")[0]
+        assert page.relocate(heading, percentage=40, selector_type=True).getall() == [heading.get()]
+
+    def test_save_selected_element(self, fetcher):
+        page = fetcher.get(self.html_url)
+        heading = page.css("h1")[0]
+        page.save(heading, "heading")
+        saved = page.retrieve("heading")
+        assert saved is not None and saved["tag"] == "h1" and saved["text"] == heading.text
 
     def test_get_properties(self, fetcher):
         """Test if different arguments with the GET request break the code or not"""
@@ -156,3 +168,53 @@ class TestFetcher:
         """``retries`` below 1 means "send the request once", not "send nothing"."""
         assert fetcher.get(self.status_200, retries=0).status == 200
         assert fetcher.get(self.status_200, retries=-1).status == 200
+
+    def test_post_dict_data_list_values_are_repeated_keys(self, fetcher):
+        """List values in a dict ``data`` are sent as repeated keys, not as their repr."""
+        body = fetcher.post(self.post_url, data={"tags": ["a", "b"], "ids": [1, 2]}).json()
+        assert body["form"] == {"tags": ["a", "b"], "ids": ["1", "2"]}
+
+    def test_post_dict_data_none_values_are_preserved(self, fetcher):
+        body = fetcher.post(self.post_url, data={"opt": None, "q": "x"}).json()
+        assert body["form"] == {"opt": "None", "q": "x"}
+
+    def test_post_dict_data_scalars_and_form_content_type(self, fetcher):
+        body = fetcher.post(self.post_url, data={"a": "x y", "b": 2}).json()
+        assert body["form"] == {"a": "x y", "b": "2"}
+        assert body["headers"]["Content-Type"] == "application/x-www-form-urlencoded"
+
+    def test_post_string_data_is_untouched(self, fetcher):
+        body = fetcher.post(self.post_url, data="a=1&a=2").json()
+        assert body["data"] == "a=1&a=2"
+
+    def test_get_params_none_values_are_preserved(self, fetcher):
+        body = fetcher.get(self.basic_url, params={"page": None, "q": "x"}).json()
+        assert body["args"] == {"page": "None", "q": "x"}
+
+    def test_get_params_list_values_are_repeated_keys(self, fetcher):
+        body = fetcher.get(self.basic_url, params={"tag": ["a", "b"]}).json()
+        assert body["args"] == {"tag": ["a", "b"]}
+
+    def test_session_post_dict_data_matches_fetcher(self):
+        with FetcherSession() as session:
+            body = session.post(self.post_url, data={"ids": [1, 2], "opt": None}).json()
+        assert body["form"] == {"ids": ["1", "2"], "opt": "None"}
+
+    @pytest.mark.parametrize("method", ["post", "put"])
+    @pytest.mark.parametrize("data", [{}, {"tags": ["a", "b"]}])
+    @pytest.mark.parametrize("payload", [{"key": "value"}, {}, [], False, 0, ""])
+    def test_json_with_data_keeps_json_body_and_content_type(self, fetcher, method, data, payload):
+        body = getattr(fetcher, method)(getattr(self, f"{method}_url"), data=data, json=payload).json()
+        assert body["headers"]["Content-Type"] == "application/json"
+        assert body["json"] == payload
+        assert body["form"] == {}
+
+    @pytest.mark.parametrize("method", ["post", "put"])
+    @pytest.mark.parametrize("data", [{}, {"tags": ["a", "b"]}])
+    @pytest.mark.parametrize("content", [b"raw", b""])
+    def test_content_with_data_keeps_raw_body(self, fetcher, method, data, content):
+        body = getattr(fetcher, method)(getattr(self, f"{method}_url"), data=data, content=content).json()
+        assert body["data"] == content.decode()
+        assert body["form"] == {}
+        if content:
+            assert body["headers"]["Content-Type"] == "application/octet-stream"

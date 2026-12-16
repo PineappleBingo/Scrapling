@@ -19,15 +19,10 @@ def _read_xml(path):
 class TestItemList:
     """Test ItemList functionality."""
 
-    def test_itemlist_is_list(self):
-        """Test that ItemList is a list subclass."""
-        items = ItemList()
-
-        assert isinstance(items, list)
-
     def test_itemlist_basic_operations(self):
         """Test basic list operations work."""
         items = ItemList()
+        assert isinstance(items, list)
 
         items.append({"id": 1})
         items.append({"id": 2})
@@ -87,7 +82,7 @@ class TestItemList:
 
             assert path.exists()
 
-            rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+            rows = list(csv.DictReader(path.read_text(encoding="utf-8").splitlines()))
             assert len(rows) == 2
             assert rows[0] == {"name": "first", "price": "10"}
             assert rows[1]["name"] == "second"
@@ -102,7 +97,7 @@ class TestItemList:
             path = Path(tmpdir) / "output.csv"
             items.to_csv(path)
 
-            reader = csv.DictReader(path.open(newline="", encoding="utf-8"))
+            reader = csv.DictReader(path.read_text(encoding="utf-8").splitlines())
             assert reader.fieldnames == ["name", "price"]
             rows = list(reader)
             assert rows[0] == {"name": "first", "price": ""}
@@ -116,7 +111,7 @@ class TestItemList:
             path = Path(tmpdir) / "output.csv"
             items.to_csv(path)
 
-            row = next(csv.DictReader(path.open(newline="", encoding="utf-8")))
+            row = next(csv.DictReader(path.read_text(encoding="utf-8").splitlines()))
             assert json.loads(row["tags"]) == ["a", "b"]
             assert json.loads(row["meta"]) == {"x": 1}
             assert row["empty"] == ""
@@ -198,6 +193,42 @@ class TestItemList:
             assert tags["_2nd"].get("name") == "2nd"
             assert tags["ok_key"].get("name") is None
 
+    def test_to_xml_sanitizes_unicode_keys_for_expat_and_lxml(self):
+        from lxml import etree as lxml_etree
+
+        sanitized_keys = [
+            "area_m²",
+            "volume_m³",
+            "ª",
+            "xº",
+            "café price",
+            "price_💰",
+            "😀emoji",
+            "brand™",
+            "temp_℃",
+            "١_arabic",
+            "H₂O",
+            "x⁴",
+        ]
+        preserved_keys = ["面积", "café", "السعر", "normal_key"]
+        item_data = {key: f"val_{i}" for i, key in enumerate(sanitized_keys + preserved_keys)}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "unicode.xml"
+            ItemList([item_data]).to_xml(path)
+
+            et_item = _read_xml(path)[0]
+            lxml_item = lxml_etree.parse(str(path)).getroot()[0]
+            assert [c.tag for c in et_item] == [c.tag for c in lxml_item]
+
+            by_original = {c.get("name", c.tag): c for c in et_item}
+            for key in sanitized_keys:
+                assert by_original[key].get("name") == key
+                assert by_original[key].tag != key
+            for key in preserved_keys:
+                assert by_original[key].tag == key
+                assert by_original[key].get("name") is None
+
     def test_to_xml_strips_characters_that_xml_forbids(self):
         """Control characters in scraped text would produce a file no parser can read"""
         items = ItemList()
@@ -259,26 +290,11 @@ class TestItemList:
             lines = path.read_text().strip().split("\n")
             assert len(lines) == 3
 
-            # Each line should be valid JSON
-            for line in lines:
-                parsed = json.loads(line)
-                assert "id" in parsed
-                assert "name" in parsed
-
-    def test_to_jsonl_one_object_per_line(self):
-        """Test that JSONL has one JSON object per line."""
-        items = ItemList()
-        items.append({"line": 1})
-        items.append({"line": 2})
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = Path(tmpdir) / "output.jsonl"
-            items.to_jsonl(path)
-
-            lines = path.read_text().strip().split("\n")
-
-            assert json.loads(lines[0])["line"] == 1
-            assert json.loads(lines[1])["line"] == 2
+            assert [json.loads(line) for line in lines] == [
+                {"id": 1, "name": "first"},
+                {"id": 2, "name": "second"},
+                {"id": 3, "name": "third"},
+            ]
 
 
 class TestCrawlStats:
@@ -462,41 +478,3 @@ class TestCrawlResult:
         assert result.stats.requests_count == 100
         assert result.stats.items_scraped == 50
         assert result.stats.requests_per_second == 10.0
-
-
-class TestCrawlResultIntegration:
-    """Integration tests for result classes."""
-
-    def test_full_workflow(self):
-        """Test realistic workflow with all result classes."""
-        # Simulate a crawl
-        stats = CrawlStats(start_time=1000.0)
-
-        # Simulate requests
-        for _ in range(10):
-            stats.increment_requests_count("default")
-            stats.increment_status(200)
-            stats.increment_response_bytes("example.com", 5000)
-
-        # Simulate some failures
-        stats.failed_requests_count = 2
-        stats.blocked_requests_count = 1
-
-        # Collect items
-        items = ItemList()
-        for i in range(8):
-            items.append({"product_id": i, "name": f"Product {i}"})
-            stats.items_scraped += 1
-
-        # Finish crawl
-        stats.end_time = 1005.0
-
-        # Create result
-        result = CrawlResult(stats=stats, items=items, paused=False)
-
-        # Verify
-        assert result.completed is True
-        assert len(result) == 8
-        assert result.stats.requests_count == 10
-        assert result.stats.requests_per_second == 2.0
-        assert result.stats.response_bytes == 50000

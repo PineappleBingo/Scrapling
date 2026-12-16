@@ -1,6 +1,13 @@
+---
+title: "Python HTTP Scraping with Fetcher and FetcherSession"
+description: "Send sync or async HTTP requests with browser impersonation, cookies, proxies and reusable sessions. Extract data from the response with Scrapling."
+---
+
 # HTTP requests
 
 The `Fetcher` class provides rapid and lightweight HTTP requests using the high-performance `curl_cffi` library with a lot of stealth capabilities.
+
+See [Internal IP checks](choosing.md#internal-ip-checks) to block non-public IPs.
 
 !!! success "Prerequisites"
 
@@ -20,10 +27,10 @@ Check out how to configure the parsing options [here](choosing.md#parser-configu
 All methods for making requests here share some arguments, so let's discuss them first.
 
 - **url**: The targeted URL
-- **stealthy_headers**: If enabled (default), it creates and adds real browser headers. It also sets a Google referer header.
+- **stealthy_headers**: If enabled (default), it creates and adds real browser headers.
 - **follow_redirects**: Controls redirect behavior. **Defaults to `"safe"`**, which follows redirects but rejects those targeting internal/private IPs (SSRF protection). Pass `True` to follow all redirects without restriction, or `False` to disable redirects entirely.
 - **timeout**: The number of seconds to wait for each request to be finished. **Defaults to 30 seconds**.
-- **retries**: The number of retries that the fetcher will do for failed requests. **Defaults to three retries**.
+- **retries**: The maximum number of attempts for failed requests, including the first attempt. **Defaults to 3**.
 - **retry_delay**: Number of seconds to wait between retry attempts. **Defaults to 1 second**.
 - **impersonate**: Impersonate specific browsers' TLS fingerprints. Accepts browser strings or a list of them like `"chrome110"`, `"firefox102"`, `"safari15_5"` to use specific versions or `"chrome"`, `"firefox"`, `"safari"`, `"edge"` to automatically use the latest version available. This makes your requests appear to come from real browsers at the TLS level. If you pass it a list of strings, it will choose a random one with each request. **Defaults to the latest available Chrome version.**
 - **http3**: Use HTTP/3 protocol for requests. **Defaults to False**. It might be problematic if used with `impersonate`.
@@ -44,7 +51,13 @@ All methods for making requests here share some arguments, so let's discuss them
     2. The available browsers to impersonate, along with their corresponding versions, are automatically displayed in the argument autocompletion and updated with each `curl_cffi` update.<br/>
     3. If any of the arguments `impersonate` or `stealthy_headers` are enabled, the fetchers will automatically generate real browser headers that match the browser version used.
 
-Other than this, for further customization, you can pass any arguments that `curl_cffi` supports for any method if that method doesn't already support them.
+You can pass other `curl_cffi` request options, except stream bodies and `multipart`. See [File uploads](#file-uploads) for sending prepared bytes.
+
+### Text encoding
+
+If text looks garbled on a non-UTF-8 page, pass `default_encoding="shift_jis"` (or the page's encoding) with your request. This sets the fallback encoding when the `Content-Type` header has no charset. It does not override a charset supplied by the server.
+
+If the server supplies an incorrect charset, you can force the correct encoding with `selector_config={"encoding": "shift_jis"}`.
 
 ### HTTP Methods
 There are additional arguments for each method, depending on the method, such as `params` for GET requests and `data`/`json` for POST/PUT/DELETE requests.
@@ -79,8 +92,7 @@ page = await AsyncFetcher.get('https://example.com')
 page = await AsyncFetcher.get('https://scrapling.requestcatcher.com/get', stealthy_headers=True)
 page = await AsyncFetcher.get('https://scrapling.requestcatcher.com/get', proxy='http://username:password@localhost:8030')
 # With parameters
- page = await AsyncFetcher.get('https://example.com/search', params={'q': 'query'})
->>>
+page = await AsyncFetcher.get('https://example.com/search', params={'q': 'query'})
 # With headers
 page = await AsyncFetcher.get('https://example.com', headers={'User-Agent': 'Custom/1.0'})
 # Basic HTTP authentication
@@ -166,6 +178,24 @@ page = await AsyncFetcher.delete('https://example.com/resource/123')
 page = await AsyncFetcher.delete('https://example.com/resource/123', stealthy_headers=True, impersonate="chrome")
 page = await AsyncFetcher.delete('https://example.com/resource/123', proxy='http://username:password@localhost:8030')
 ```
+
+### File uploads
+
+Read files before sending them. File objects, `BytesIO`, and iterators passed through `data` or `content` raise `TypeError`, as do `multipart` objects. Normal form data and `json` still work.
+
+For a raw file upload, send the file bytes with their content type.
+
+```python
+from pathlib import Path
+from scrapling.fetchers import Fetcher
+
+body = Path("report.csv").read_bytes()
+page = Fetcher.post("https://example.com/upload", content=body, headers={"Content-Type": "text/csv"})
+```
+
+The same arguments work with `AsyncFetcher`, both modes of `FetcherSession`, and spider requests.
+
+The full upload is held in memory. Prepare the body once and reuse it for repeated requests so duplicate filtering and caching can use the same fingerprint.
 
 ## Session Management
 

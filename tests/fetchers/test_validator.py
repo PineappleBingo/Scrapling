@@ -1,13 +1,58 @@
 import pytest
+from sys import executable
+from types import SimpleNamespace
+
+from scrapling.fetchers import AsyncStealthySession, StealthySession
 from scrapling.engines._browsers._validators import (
     validate,
+    validate_fetch,
     StealthConfig,
     PlaywrightConfig,
+    RemoteConfig,
 )
 
 
 class TestValidators:
     """Test configuration validators"""
+
+    @pytest.mark.parametrize("session_type", [StealthySession, AsyncStealthySession])
+    @pytest.mark.parametrize("kwargs", [{}, {"executable_path": "old", "additional_args": {"executable_path": "old"}}])
+    def test_browser_executable_from_environment(self, session_type, kwargs, monkeypatch):
+        monkeypatch.delenv("SCRAPLING_EXECUTABLE_PATH", raising=False)
+        session = session_type(**kwargs)
+        assert "executable_path" not in (session._browser_options | session._context_options)
+        monkeypatch.setenv("SCRAPLING_EXECUTABLE_PATH", executable)
+        session = session_type(**kwargs)
+        assert (session._browser_options | session._context_options)["executable_path"] == executable
+
+    @pytest.mark.parametrize("model", [PlaywrightConfig, StealthConfig])
+    def test_request_recording_replaces_xhr_config(self, model):
+        config = validate({"record_requests": True, "max_recorded_requests": 50}, model)
+        assert config.record_requests and config.max_recorded_requests == 50
+        assert "capture_xhr" not in model.__struct_fields__
+
+    @pytest.mark.parametrize("model", [PlaywrightConfig, StealthConfig])
+    @pytest.mark.parametrize("value", [None, ".*"])
+    def test_removed_xhr_option_is_rejected_by_config_and_fetch(self, model, value):
+        kwargs = {"capture_xhr": value}
+        message = "capture_xhr was removed; use record_requests=True and session.network."
+        with pytest.raises(TypeError, match=message):
+            validate(kwargs, model)
+        with pytest.raises(TypeError, match=message):
+            validate_fetch(kwargs, SimpleNamespace(_config=model()), model)
+
+    @pytest.mark.parametrize("model", [PlaywrightConfig, StealthConfig])
+    def test_other_unknown_options_keep_existing_behavior(self, model):
+        config = validate({"unknown_option": True}, model)
+        assert not hasattr(config, "unknown_option")
+        params = validate_fetch({"unknown_option": True}, SimpleNamespace(_config=config), model)
+        assert params.timeout == config.timeout
+        assert not hasattr(params, "unknown_option")
+
+    @pytest.mark.parametrize("session_type", [StealthySession, AsyncStealthySession])
+    def test_removed_xhr_option_is_rejected_by_sessions(self, session_type):
+        with pytest.raises(TypeError, match="capture_xhr was removed"):
+            session_type(capture_xhr=".*")
 
     def test_playwright_config_valid(self):
         """Test valid PlaywrightConfig"""
@@ -39,26 +84,25 @@ class TestValidators:
         with pytest.raises(TypeError):
             validate(params, PlaywrightConfig)
 
-    def test_playwright_config_invalid_cdp_url(self):
-        """Test PlaywrightConfig with invalid CDP URL"""
+    def test_remote_config_invalid_cdp_url(self):
         params = {"cdp_url": "invalid-url"}
 
         with pytest.raises(TypeError):
-            validate(params, PlaywrightConfig)
+            validate(params, RemoteConfig)
 
         for cdp_url in ("ftp://localhost:9222", "localhost:9222", "http://"):
             with pytest.raises(TypeError):
-                validate({"cdp_url": cdp_url}, PlaywrightConfig)
+                validate({"cdp_url": cdp_url}, RemoteConfig)
 
-    def test_playwright_config_cdp_url_schemes(self):
-        """Test PlaywrightConfig accepts both WebSocket and HTTP CDP endpoints"""
+    def test_remote_config_cdp_url_schemes(self):
         for cdp_url in (
             "ws://localhost:9222",
             "wss://cdp.example.com/session",
             "http://localhost:9222",
             "https://cdp.example.com",
         ):
-            assert validate({"cdp_url": cdp_url}, PlaywrightConfig).cdp_url == cdp_url
+            config = validate({"cdp_url": cdp_url}, RemoteConfig)
+            assert isinstance(config, RemoteConfig) and config.cdp_url == cdp_url
 
     def test_stealth_config_valid(self):
         """Test valid StealthConfig"""
@@ -103,3 +147,13 @@ class TestValidators:
         config = validate(params, StealthConfig)
 
         assert config.blocked_domains == {"ads.example.com"}
+
+    @pytest.mark.parametrize("model", [PlaywrightConfig, StealthConfig])
+    def test_load_dom_defaults_to_false(self, model):
+        config = validate({}, model)
+        assert config.load_dom is False
+
+    @pytest.mark.parametrize("model", [PlaywrightConfig, StealthConfig, RemoteConfig])
+    def test_google_search_defaults_to_false(self, model):
+        kwargs = {"cdp_url": "http://localhost:9222"} if model is RemoteConfig else {}
+        assert validate(kwargs, model).google_search is False

@@ -3,6 +3,8 @@ from inspect import signature
 from urllib.parse import urljoin
 from difflib import SequenceMatcher
 from re import Pattern as re_Pattern
+from functools import cached_property
+from codecs import lookup as lookup_encoding
 
 from lxml.html import HtmlElement, HTMLParser
 from cssselect import SelectorError, SelectorSyntaxError, parse as split_selectors
@@ -72,6 +74,7 @@ _find_all_elements_with_spaces = XPath(
     ".//*[normalize-space(text())]"
 )  # This selector gets all elements with text content
 _find_all_text_nodes = XPath(".//text()")
+_find_base_href = XPath("string((//base[not(ancestor::template)]/@href)[1])", smart_strings=False)
 
 
 class Selector(SelectorsGeneration):
@@ -86,7 +89,6 @@ class Selector(SelectorsGeneration):
         "__attributes",
         "__text",
         "__tag",
-        "__keep_cdata",
         "_raw_body",
     )
 
@@ -98,7 +100,6 @@ class Selector(SelectorsGeneration):
         huge_tree: bool = True,
         root: Optional[HtmlElement] = None,
         keep_comments: Optional[bool] = False,
-        keep_cdata: Optional[bool] = False,
         adaptive: Optional[bool] = False,
         _storage: Optional[StorageSystemMixin] = None,
         storage: Any = SQLiteStorageSystem,
@@ -121,7 +122,6 @@ class Selector(SelectorsGeneration):
         :param root: Used internally to pass etree objects instead of text/body arguments, it takes the highest priority.
             Don't use it unless you know what you are doing!
         :param keep_comments: While parsing the HTML body, drop comments or not. Disabled by default for obvious reasons
-        :param keep_cdata: While parsing the HTML body, drop cdata or not. Disabled by default for cleaner HTML.
         :param adaptive: Globally turn off the adaptive feature in all functions, this argument takes higher
             priority over all adaptive related arguments/functions in the class.
         :param storage: The storage class to be passed for adaptive functionalities, see ``Docs`` for more info.
@@ -134,7 +134,6 @@ class Selector(SelectorsGeneration):
         self.url = url
         self._raw_body: str | bytes = ""
         self.encoding = encoding
-        self.__keep_cdata = keep_cdata
         self.__huge_tree_enabled = huge_tree
         self.__keep_comments = keep_comments
         # For selector stuff
@@ -160,10 +159,26 @@ class Selector(SelectorsGeneration):
                 compact=True,
                 huge_tree=huge_tree,
                 default_doctype=True,  # Supported by lxml but missing from stubs
-                strip_cdata=(not keep_cdata),
             )
-            parser = HTMLParser(**_parser_kwargs)
-            self._root = cast(HtmlElement, fromstring(body or "<html/>", parser=parser, base_url=url or ""))
+            try:
+                parser = HTMLParser(**_parser_kwargs)
+            except LookupError:
+                if not encoding:
+                    raise
+                canonical = lookup_encoding(encoding).name
+                for candidate in dict.fromkeys((canonical, canonical.replace("_", "-"))):
+                    try:
+                        parser = HTMLParser(**{**_parser_kwargs, "encoding": candidate})
+                        self.encoding = candidate
+                        break
+                    except LookupError:
+                        continue
+                else:
+                    raise
+            parsed_root = fromstring(body or "<html/>", parser=parser, base_url=url or "")
+            if parsed_root is None:
+                parsed_root = fromstring("<html/>", parser=parser, base_url=url or "")
+            self._root = cast(HtmlElement, parsed_root)
             self._raw_body = content
 
         else:
@@ -225,7 +240,6 @@ class Selector(SelectorsGeneration):
             adaptive=self.__adaptive_enabled,
             _storage=self._storage,
             keep_comments=self.__keep_comments,
-            keep_cdata=self.__keep_cdata,
             huge_tree=self.__huge_tree_enabled,
         )
 
@@ -236,7 +250,6 @@ class Selector(SelectorsGeneration):
         adaptive = self.__adaptive_enabled
         storage = self._storage
         comments = self.__keep_comments
-        cdata = self.__keep_cdata
         huge_tree = self.__huge_tree_enabled
 
         return Selectors(
@@ -247,7 +260,6 @@ class Selector(SelectorsGeneration):
                 adaptive=adaptive,
                 _storage=storage,
                 keep_comments=comments,
-                keep_cdata=cdata,
                 huge_tree=huge_tree,
             )
             for el in elements
@@ -277,6 +289,21 @@ class Selector(SelectorsGeneration):
         if not self.__tag:
             self.__tag = str(self._root.tag)
         return self.__tag or ""
+
+    @cached_property
+    def _base_url(self) -> str:
+        """Get the base url of the page if any"""
+        # Ref.: https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/base
+        if self._root is not None and not self._is_text_node(self._root):
+            href = str(_find_base_href(self._root)).strip()
+            if not href:
+                return self.url
+
+            # the href can be relative but if it's not then url join will return `href`
+            url = urljoin(self.url, href)
+            if not url.startswith(("data:", "javascript:")):
+                return url
+        return self.url
 
     @property
     def text(self) -> TextHandler:
@@ -340,8 +367,8 @@ class Selector(SelectorsGeneration):
         return cast(TextHandler, TextHandler(separator).join(_all_strings))
 
     def urljoin(self, relative_url: str) -> str:
-        """Join this Selector's url with a relative url to form an absolute full URL."""
-        return urljoin(self.url, relative_url)
+        """Resolve a URL against the first HTML base href or the page URL."""
+        return urljoin(self._base_url, relative_url)
 
     @property
     def attrib(self) -> AttributesHandler:
@@ -397,6 +424,9 @@ class Selector(SelectorsGeneration):
     def parent(self) -> Optional["Selector"]:
         """Return the direct parent of the element or ``None`` otherwise"""
         _parent = self._root.getparent()
+        # lxml points tail text at the preceding node, whose parent contains the text.
+        if _parent is not None and isinstance(self._root, _ElementUnicodeResult) and self._root.is_tail:
+            _parent = _parent.getparent()
         return self.__element_convertor(_parent) if _parent is not None else None
 
     @property
@@ -535,7 +565,7 @@ class Selector(SelectorsGeneration):
     ) -> Union[List[HtmlElement], "Selectors"]:
         """This function will search again for the element in the page tree, used automatically on page structure change
 
-        :param element: The element we want to relocate in the tree
+        :param element: The element from the old page to find in this page.
         :param percentage: The minimum percentage to accept and not going lower than that. Be aware that the percentage
          calculation depends solely on the page structure, so don't play with this number unless you must know
          what you are doing!
@@ -544,7 +574,7 @@ class Selector(SelectorsGeneration):
         """
         score_table: Dict[float, List[Any]] = {}
         # Note: `element` will most likely always be a dictionary at this point.
-        if isinstance(element, self.__class__):
+        if isinstance(element, Selector):
             element = element._root
 
         if issubclass(type(element), HtmlElement):
@@ -605,31 +635,35 @@ class Selector(SelectorsGeneration):
             return Selectors()
 
         try:
-            if not self.__adaptive_enabled or "," not in selector:
-                # No need to split selectors in this case, let's save some CPU cycles :)
-                xpath_selector = _css_to_xpath(selector)
-                return self.xpath(
-                    xpath_selector,
-                    identifier or selector,
-                    adaptive,
-                    auto_save,
-                    percentage,
-                )
+            if not (self.__adaptive_enabled and (adaptive or auto_save)) or "," not in selector:
+                return self.xpath(_css_to_xpath(selector), identifier or selector, adaptive, auto_save, percentage)
 
+            parts = split_selectors(selector)
+            if len(parts) == 1:
+                return self.xpath(_css_to_xpath(selector), identifier or selector, adaptive, auto_save, percentage)
+
+            relocated = False
             results = Selectors()
-            for single_selector in split_selectors(selector):
-                # I'm doing this only so the `save` function saves data correctly for combined selectors
-                # Like using the ',' to combine two different selectors that point to different elements.
-                xpath_selector = _css_to_xpath(single_selector.canonical())
-                results += self.xpath(
-                    xpath_selector,
-                    identifier or single_selector.canonical(),
-                    adaptive,
-                    auto_save,
-                    percentage,
-                )
+            for part in parts:
+                canonical = part.canonical()
+                part_xpath = _css_to_xpath(canonical)
+                if adaptive and not self._root.xpath(part_xpath):
+                    relocated = True
+                results += self.xpath(part_xpath, identifier or canonical, adaptive, auto_save, percentage)
 
-            return Selectors(results)
+            if not relocated:
+                return self.xpath(_css_to_xpath(selector))
+
+            seen: Dict[Any, Selector] = {}
+            for sel in results:
+                node = sel._root
+                key: Any = (
+                    (node.getparent(), node.is_attribute, node.attrname, node.is_tail)
+                    if isinstance(node, _ElementUnicodeResult)
+                    else node
+                )
+                seen.setdefault(key, sel)
+            return Selectors(seen.values())
         except (
             SelectorError,
             SelectorSyntaxError,
@@ -668,7 +702,13 @@ class Selector(SelectorsGeneration):
             return Selectors()
 
         try:
-            if elements := self._root.xpath(selector, **kwargs):
+            elements = self._root.xpath(selector, **kwargs)
+            # string(), count(), boolean() and the like return one value instead of a list of nodes
+            if not isinstance(elements, list):
+                value = ("1" if elements else "0") if isinstance(elements, bool) else str(elements)
+                return self.__elements_convertor([_ElementUnicodeResult(value)])
+
+            if elements:
                 if not self.__adaptive_enabled and auto_save:
                     log.warning(
                         "Argument `auto_save` will be ignored because `adaptive` wasn't enabled on initialization. Check docs for more info."
@@ -708,12 +748,12 @@ class Selector(SelectorsGeneration):
 
     def find_all(
         self,
-        *args: str | Iterable[str] | Pattern | Callable | Dict[str, str],
+        *args: str | List[str] | Tuple[str, ...] | Set[str] | Pattern | Callable | Dict[str, str],
         **kwargs: str,
     ) -> "Selectors":
         """Find elements by filters of your creations for ease.
 
-        :param args: Tag name(s), iterable of tag names, regex patterns, function, or a dictionary of elements' attributes. Leave empty for selecting all.
+        :param args: Tag name(s), a list/tuple/set of tag names, regex patterns, function, or a dictionary of elements' attributes. Leave empty for selecting all.
         :param kwargs: The attributes you want to filter elements based on it.
         :return: The `Selectors` object of the elements or empty list
         """
@@ -734,10 +774,10 @@ class Selector(SelectorsGeneration):
                 tags.add(arg)
 
             elif type(arg) in (list, tuple, set):
-                arg = cast(Iterable, arg)  # Type narrowing for type checkers like pyright
-                if not all(map(lambda x: isinstance(x, str), arg)):
+                items = cast(List[str] | Tuple[str, ...] | Set[str], arg)
+                if not all(isinstance(x, str) for x in items):
                     raise TypeError("Nested Iterables are not accepted, only iterables of tag names are accepted")
-                tags.update(set(arg))
+                tags.update(items)
 
             elif isinstance(arg, dict):
                 if not all([(isinstance(k, str) and isinstance(v, str)) for k, v in arg.items()]):
@@ -806,12 +846,12 @@ class Selector(SelectorsGeneration):
 
     def find(
         self,
-        *args: str | Iterable[str] | Pattern | Callable | Dict[str, str],
+        *args: str | List[str] | Tuple[str, ...] | Set[str] | Pattern | Callable | Dict[str, str],
         **kwargs: str,
     ) -> Optional["Selector"]:
         """Find elements by filters of your creations for ease, then return the first result. Otherwise return `None`.
 
-        :param args: Tag name(s), iterable of tag names, regex patterns, function, or a dictionary of elements' attributes. Leave empty for selecting all.
+        :param args: Tag name(s), a list/tuple/set of tag names, regex patterns, function, or a dictionary of elements' attributes. Leave empty for selecting all.
         :param kwargs: The attributes you want to filter elements based on it.
         :return: The `Selector` object of the element or `None` if the result didn't match
         """
@@ -893,7 +933,7 @@ class Selector(SelectorsGeneration):
         score += SequenceMatcher(None, tuple(dict1.values()), tuple(dict2.values())).ratio() * 0.5
         return score
 
-    def save(self, element: HtmlElement, identifier: str) -> None:
+    def save(self, element: Union[HtmlElement, "Selector"], identifier: str) -> None:
         """Saves the element's unique properties to the storage for retrieval and relocation later
 
         :param element: The element itself that we want to save to storage, it can be a ` Selector ` or pure ` HtmlElement `
@@ -901,9 +941,7 @@ class Selector(SelectorsGeneration):
             the docs for more info.
         """
         if self.__adaptive_enabled and self._storage:
-            target_element: Any = element
-            if isinstance(target_element, self.__class__):
-                target_element = target_element._root
+            target_element = element._root if isinstance(element, Selector) else element
 
             if self._is_text_node(target_element):
                 target_element = target_element.getparent()
@@ -939,7 +977,7 @@ class Selector(SelectorsGeneration):
             else:
                 if TYPE_CHECKING:
                     assert isinstance(self._raw_body, bytes)
-                return TextHandler(self._raw_body.decode()).json()
+                return TextHandler(self._raw_body.decode(self.encoding or "utf-8")).json()
         elif self.text:
             return self.text.json()
         else:
@@ -1002,10 +1040,10 @@ class Selector(SelectorsGeneration):
         checks: int = 0
 
         if original_attributes:
-            score += sum(
-                SequenceMatcher(None, v, candidate_attributes.get(k, "")).ratio()
-                for k, v in original_attributes.items()
-            )
+            for k, v in original_attributes.items():
+                candidate_value = candidate_attributes.get(k, "")
+                # Identical values always have a ratio of 1.0, so skip building a matcher for them
+                score += 1 if v == candidate_value else SequenceMatcher(None, v, candidate_value).ratio()
             # Using `max` so candidates with extra attributes are penalized and candidates
             # with fewer attributes don't get inflated scores from a smaller denominator
             checks += max(len(original_attributes), len(candidate_attributes))
@@ -1025,7 +1063,7 @@ class Selector(SelectorsGeneration):
 
         if checks:
             return round(score / checks, 2) >= similarity_threshold
-        return False
+        return 0 >= similarity_threshold
 
     def find_similar(
         self,

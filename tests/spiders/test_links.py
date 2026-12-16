@@ -56,10 +56,77 @@ class TestExtractBasic:
         resp = _make_response('<a href="foo/bar">x</a>', url="https://example.com/sub/")
         assert LinkExtractor().extract(resp) == ["https://example.com/sub/foo/bar"]
 
-    def test_empty_allow_means_match_all(self):
-        resp = _make_response('<a href="/anything">x</a><a href="/else">y</a>')
-        out = LinkExtractor().extract(resp)
-        assert len(out) == 2
+
+class TestMalformedLinks:
+    @pytest.mark.parametrize("canonicalize", [True, False])
+    @pytest.mark.parametrize("deny_extensions", [None, ()])
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://[broken/page",
+            "https://broken]/page",
+            "https://example.com\uff0fother/",
+            "https://example.com:99999/page",
+            "https://example.com:badport/page",
+        ],
+    )
+    def test_matches_rejects_bad_urls(
+        self, url: str, canonicalize: bool, deny_extensions: tuple | None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """URL matching returns False and logs a debug message when URL parsing fails."""
+        with caplog.at_level("DEBUG", logger="scrapling"):
+            assert LinkExtractor(canonicalize=canonicalize, deny_extensions=deny_extensions).matches(url) is False
+        assert f"Skipping the extraction of bad URL {url!r}" in caplog.text
+
+    def test_matches_rejects_empty_hostname(self) -> None:
+        assert LinkExtractor(canonicalize=False).matches("https:///only-path") is False
+        assert LinkExtractor(canonicalize=False).matches("https://") is False
+
+    @pytest.mark.parametrize("canonicalize", [True, False])
+    @pytest.mark.parametrize(
+        "href",
+        [
+            "http://[broken",
+            "//[not-an-ip]/",
+            "https://example.com\uff0fother/",
+            "https://example.com:99999/page",
+        ],
+    )
+    def test_bad_href_does_not_discard_valid_links(self, href: str, canonicalize: bool) -> None:
+        """A bad link must not prevent either neighboring link from being returned."""
+        response = _make_response(f'<a href="/before">before</a><a href="{href}">bad</a><a href="/after">after</a>')
+        assert LinkExtractor(canonicalize=canonicalize).extract(response) == [
+            "https://example.com/before",
+            "https://example.com/after",
+        ]
+
+    @pytest.mark.parametrize("canonicalize", [True, False])
+    def test_bad_url_returned_by_process_is_skipped(self, canonicalize: bool) -> None:
+        """URL normalization also handles malformed output from a process callback."""
+
+        def process(url: str) -> str:
+            """Rewrite one URL to a malformed bracketed host."""
+            return "http://[broken" if url.endswith("/bad") else url
+
+        response = _make_response('<a href="/bad">bad</a><a href="/after">after</a>')
+        assert LinkExtractor(process=process, canonicalize=canonicalize).extract(response) == [
+            "https://example.com/after"
+        ]
+
+    def test_process_errors_still_propagate(self) -> None:
+        """Exceptions raised by user code must not be mistaken for malformed URLs."""
+
+        def process(url: str) -> str:
+            """Fail to process an otherwise valid URL."""
+            raise ValueError("process callback failed")
+
+        with pytest.raises(ValueError, match="process callback failed"):
+            LinkExtractor(process=process).extract(_make_response('<a href="/valid">valid</a>'))
+
+    def test_valid_ipv6_link_is_kept(self) -> None:
+        """Bracketed IPv6 hosts are valid when their address is well formed."""
+        response = _make_response('<a href="http://[::1]/page">IPv6</a>')
+        assert LinkExtractor().extract(response) == ["http://[::1]/page"]
 
 
 class TestAllowDeny:
@@ -134,6 +201,61 @@ class TestRestrict:
         resp = _make_response(html)
         urls = LinkExtractor(restrict_xpath='//div[@id="content"]').extract(resp)
         assert urls == ["https://example.com/c"]
+
+    def test_restrict_css_matching_the_link_itself(self):
+        html = """
+        <html><body>
+            <div id="nav"><a class="next" href="/next">next</a></div>
+            <a class="other" href="/other">other</a>
+        </body></html>
+        """
+        resp = _make_response(html)
+        assert LinkExtractor(restrict_css="a.next").extract(resp) == ["https://example.com/next"]
+
+    def test_restrict_xpath_matching_the_link_itself(self):
+        html = """
+        <html><body>
+            <div id="nav"><a class="next" href="/next">next</a></div>
+            <a class="other" href="/other">other</a>
+        </body></html>
+        """
+        resp = _make_response(html)
+        assert LinkExtractor(restrict_xpath='//a[@class="next"]').extract(resp) == ["https://example.com/next"]
+
+    def test_restrict_container_and_link_keep_order_without_duplicates(self):
+        html = """
+        <html><body>
+            <div id="nav"><a href="/first">first</a><a class="next" href="/next">next</a></div>
+            <a href="/outer"><area href="/inner"></a>
+        </body></html>
+        """
+        resp = _make_response(html)
+        assert LinkExtractor(restrict_css="#nav").extract(resp) == [
+            "https://example.com/first",
+            "https://example.com/next",
+        ]
+        # The matched <a> still contributes its own link, then the links inside it
+        assert LinkExtractor(restrict_css="a[href='/outer']").extract(resp) == [
+            "https://example.com/outer",
+            "https://example.com/inner",
+        ]
+        # A container and the links inside it are both matched, but each link is returned once
+        assert LinkExtractor(restrict_css="#nav, #nav a").extract(resp) == [
+            "https://example.com/first",
+            "https://example.com/next",
+        ]
+
+    def test_restrict_matching_nothing_extracts_nothing(self):
+        html = """
+        <html><body>
+            <nav><a href="/nav-link">n</a></nav>
+            <main><a href="/main-link">m</a></main>
+        </body></html>
+        """
+        resp = _make_response(html)
+        assert LinkExtractor(restrict_css=".pagination").extract(resp) == []
+        assert LinkExtractor(restrict_xpath='//div[@class="pagination"]').extract(resp) == []
+        assert LinkExtractor(restrict_css=".pagination", restrict_xpath="//aside").extract(resp) == []
 
 
 class TestTagsAttrs:

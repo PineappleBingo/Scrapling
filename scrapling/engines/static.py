@@ -1,8 +1,10 @@
 from abc import ABC
 from random import choice
 from time import sleep as time_sleep
+from urllib.parse import urlencode
 from asyncio import sleep as asyncio_sleep
 
+from playwright_blocker import validate_url
 from curl_cffi.curl import CurlError
 from curl_cffi import CurlHttpVersion
 from curl_cffi.requests import (
@@ -26,11 +28,21 @@ from scrapling.core._types import (
 
 from .toolbelt.custom import Response
 from .toolbelt.convertor import ResponseFactory
+from .toolbelt.navigation import _INTERNAL_REQUESTS
 from .toolbelt.proxy_rotation import ProxyRotator, is_proxy_error
 from ._browsers._types import RequestsSession, GetRequestParams, DataRequestParams, ImpersonateType
 from .toolbelt.fingerprints import generate_headers, __default_useragent__
 
 _NO_SESSION: Any = object()
+
+
+def _validate_request_body(kwargs: Dict[str, Any]) -> None:
+    if kwargs.get("files") is not None or kwargs.get("multipart") is not None:
+        raise TypeError("Use prepared bytes in 'content' with Content-Type instead of 'files' or 'multipart'.")
+    for name, types in (("data", (dict, list, tuple, str, bytes)), ("content", (str, bytes, bytearray))):
+        value = kwargs.get(name)
+        if value is not None and not isinstance(value, types):
+            raise TypeError(f"'{name}' does not support streams. Read or encode the body as bytes before sending.")
 
 
 def _select_random_browser(impersonate: ImpersonateType) -> Optional[BrowserTypeLiteral]:
@@ -52,6 +64,7 @@ class _ConfigurationLogic(ABC):
     __slots__ = (
         "_default_impersonate",
         "_stealth",
+        "_block_private_ips",
         "_default_proxies",
         "_default_proxy",
         "_default_proxy_auth",
@@ -72,6 +85,7 @@ class _ConfigurationLogic(ABC):
     def __init__(self, **kwargs: Unpack[RequestsSession]):
         self._default_impersonate = kwargs.get("impersonate", "chrome")
         self._stealth = kwargs.get("stealthy_headers", True)
+        self._block_private_ips = _INTERNAL_REQUESTS == "0"
         self._default_proxies = kwargs.get("proxies") or {}
         self._default_proxy = kwargs.get("proxy") or None
         self._default_proxy_auth = kwargs.get("proxy_auth") or None
@@ -101,6 +115,7 @@ class _ConfigurationLogic(ABC):
 
     def _merge_request_args(self, **method_kwargs) -> Dict[str, Any]:
         """Merge request-specific arguments with default session arguments."""
+        _validate_request_body(method_kwargs)
         url = method_kwargs.pop("url")
 
         # Get parameters from kwargs or use defaults
@@ -139,6 +154,7 @@ class _ConfigurationLogic(ABC):
             "proxies",
             "proxy",
             "proxy_auth",
+            "proxy_rotator",
             "timeout",
             "follow_redirects",
             "max_redirects",
@@ -156,6 +172,16 @@ class _ConfigurationLogic(ABC):
             if k not in skip_keys and v is not None:
                 final_args[k] = v
 
+        if (
+            isinstance(final_args.get("data"), dict)
+            and final_args.get("json") is None
+            and final_args.get("content") is None
+            and not final_args.get("multipart")
+        ):
+            final_args["data"] = urlencode(final_args["data"], doseq=True)
+            if not any(k.lower() == "content-type" for k in final_args["headers"]):
+                final_args["headers"]["Content-Type"] = "application/x-www-form-urlencoded"
+
         if http3_enabled:  # pragma: no cover
             final_args["http_version"] = CurlHttpVersion.V3ONLY
             if impersonate:
@@ -169,15 +195,17 @@ class _ConfigurationLogic(ABC):
         """
         1. Adds a useragent to the headers if it doesn't have one
         2. Generates real headers and append them to current headers
-        3. Sets a Google referer header.
         """
         # Merge session headers with request headers, request takes precedence (if it was set)
-        final_headers = {**self._default_headers, **(headers if headers else {})}
+        # Header names are case-insensitive, so a session header spelled differently must not be sent next to it
+        headers = headers if headers else {}
+        request_keys = {k.lower() for k in headers}
+        session_headers = {
+            k: v for k, v in self._default_headers.items() if k in headers or k.lower() not in request_keys
+        }
+        final_headers = {**session_headers, **headers}
         headers_keys = {k.lower() for k in final_headers}
         if stealth:
-            if "referer" not in headers_keys:
-                final_headers["referer"] = "https://www.google.com/"
-
             if not impersonate_enabled:  # Curl will generate the suitable headers
                 extra_headers = generate_headers(browser_mode=False)
                 final_headers.update(
@@ -225,6 +253,8 @@ class _SyncSessionLogic(_ConfigurationLogic):
         """
         Perform an HTTP request using the configured session.
         """
+        if self._block_private_ips:
+            validate_url(kwargs["url"])
         stealth = self._stealth if stealth is None else stealth
 
         selector_config = self._get_param(kwargs, "selector_config", self.selector_config) or self.selector_config
@@ -232,6 +262,15 @@ class _SyncSessionLogic(_ConfigurationLogic):
         max_retries = max(1, self._get_param(kwargs, "retries", self._default_retries) or 1)
         retry_delay = self._get_param(kwargs, "retry_delay", self._default_retry_delay)
         static_proxy = kwargs.pop("proxy", None)
+        request_rotator = kwargs.pop("proxy_rotator", None)
+        proxy_rotator = request_rotator or self._proxy_rotator
+        if (request_rotator and static_proxy is not None) or (
+            proxy_rotator and static_proxy is None and self._get_param(kwargs, "proxies", self._default_proxies)
+        ):
+            raise ValueError(
+                "Cannot use 'proxy_rotator' together with 'proxy' or 'proxies'. "
+                "Use either a static proxy or proxy rotation, not both."
+            )
 
         session = self._curl_session
         one_off_request = False
@@ -247,8 +286,8 @@ class _SyncSessionLogic(_ConfigurationLogic):
         try:
             for attempt in range(max_retries):
                 proxy: Optional[ProxyType]
-                if self._proxy_rotator and static_proxy is None:
-                    proxy = self._proxy_rotator.get_proxy()
+                if proxy_rotator and static_proxy is None:
+                    proxy = proxy_rotator.get_proxy()
                 else:
                     proxy = static_proxy or self._default_proxy
 
@@ -441,6 +480,8 @@ class _ASyncSessionLogic(_ConfigurationLogic):
         """
         Perform an HTTP request using the configured session.
         """
+        if self._block_private_ips:
+            validate_url(kwargs["url"])
         stealth = self._stealth if stealth is None else stealth
 
         selector_config = self._get_param(kwargs, "selector_config", self.selector_config) or self.selector_config
@@ -448,6 +489,15 @@ class _ASyncSessionLogic(_ConfigurationLogic):
         max_retries = max(1, self._get_param(kwargs, "retries", self._default_retries) or 1)
         retry_delay = self._get_param(kwargs, "retry_delay", self._default_retry_delay)
         static_proxy = kwargs.pop("proxy", None)
+        request_rotator = kwargs.pop("proxy_rotator", None)
+        proxy_rotator = request_rotator or self._proxy_rotator
+        if (request_rotator and static_proxy is not None) or (
+            proxy_rotator and static_proxy is None and self._get_param(kwargs, "proxies", self._default_proxies)
+        ):
+            raise ValueError(
+                "Cannot use 'proxy_rotator' together with 'proxy' or 'proxies'. "
+                "Use either a static proxy or proxy rotation, not both."
+            )
 
         session = self._async_curl_session
         one_off_request = False
@@ -466,8 +516,8 @@ class _ASyncSessionLogic(_ConfigurationLogic):
             # Determine if we should use proxy rotation
             for attempt in range(max_retries):
                 proxy: Optional[ProxyType]
-                if self._proxy_rotator and static_proxy is None:
-                    proxy = self._proxy_rotator.get_proxy()
+                if proxy_rotator and static_proxy is None:
+                    proxy = proxy_rotator.get_proxy()
                 else:
                     proxy = static_proxy or self._default_proxy
 
@@ -680,7 +730,7 @@ class FetcherSession:
         """
         :param impersonate: Browser version to impersonate. Can be a single browser string or a list of browser strings for random selection. (Default: latest available Chrome version)
         :param http3: Whether to use HTTP3. Defaults to False. It might be problematic if used it with `impersonate`.
-        :param stealthy_headers: If enabled (default), it creates and adds real browser headers. It also sets a Google referer header.
+        :param stealthy_headers: If enabled (default), it creates and adds real browser headers.
         :param proxies: Dict of proxies to use. Format: {"http": proxy_url, "https": proxy_url}.
         :param proxy: Proxy URL to use. Format: "http://username:password@localhost:8030".
                      Cannot be used together with the `proxies` parameter.

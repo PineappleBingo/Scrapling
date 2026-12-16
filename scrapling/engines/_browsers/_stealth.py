@@ -1,10 +1,12 @@
 from random import randint
 from re import compile as re_compile
-from time import sleep as time_sleep
+from time import monotonic, sleep as time_sleep
 from asyncio import sleep as asyncio_sleep
+from contextlib import suppress
 
-from playwright.sync_api import Locator, Page
-from playwright.async_api import Page as async_Page, Locator as AsyncLocator
+from playwright_blocker import validate_url
+from patchright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
+from patchright.async_api import Page as async_Page, Locator as AsyncLocator
 from patchright.sync_api import sync_playwright
 from patchright.async_api import async_playwright
 
@@ -39,6 +41,8 @@ class StealthySession(SyncSession, StealthySessionMixin):
     def __init__(self, **kwargs: Unpack[StealthSession]):
         """A Browser session manager with page pooling, it's using a persistent browser Context by default with a temporary user profile directory.
 
+        :param record_requests: Save completed browser requests and responses. Failed or unfinished requests are omitted. Defaults to False.
+        :param max_recorded_requests: Maximum retained requests per session. Defaults to 1000; older entries are removed.
         :param headless: Run the browser in headless/hidden (default), or headful/visible mode.
         :param disable_resources: Drop requests for unnecessary resources for a speed boost.
             Requests dropped are of type `font`, `image`, `media`, `beacon`, `object`, `imageset`, `texttrack`, `websocket`, `csp_report`, and `stylesheet`.
@@ -61,9 +65,9 @@ class StealthySession(SyncSession, StealthySessionMixin):
         :param hide_canvas: Add random noise to canvas operations to prevent fingerprinting.
         :param block_webrtc: Forces WebRTC to respect proxy settings to prevent local IP address leak.
         :param allow_webgl: Enabled by default. Disabling it disables WebGL and WebGL 2.0 support entirely. Disabling WebGL is not recommended as many WAFs now check if WebGL is enabled.
-        :param load_dom: Enabled by default, wait for all JavaScript on page(s) to fully load and execute.
-        :param cdp_url: Instead of launching a new browser instance, connect to this CDP URL to control real browsers through CDP.
-        :param google_search: Enabled by default, Scrapling will set a Google referer header.
+        :param load_dom: Disabled by default. Wait for both the page's full `load` state (all resources and scripts) and `domcontentloaded`.
+        :param pierce_shadow: Include open Shadow DOM content in the response HTML. Defaults to False.
+        :param google_search: Disabled by default. Scrapling will set a Google referer header.
         :param extra_headers: A dictionary of extra headers to add to the request. _The referer set by `google_search` takes priority over the referer set here if used together._
         :param proxy: The proxy to be used with requests, it can be a string or a dictionary with the keys 'server', 'username', and 'password' only.
         :param user_data_dir: Path to a User Data Directory, which stores browser session data like cookies and local storage. The default is to create a temporary directory.
@@ -72,38 +76,34 @@ class StealthySession(SyncSession, StealthySessionMixin):
         :param additional_args: Additional arguments to be passed to Playwright's context as additional settings, and it takes higher priority than Scrapling's settings.
         """
         self.__validate__(**kwargs)
-        super().__init__()
+        super().__init__(
+            record_requests=self._config.record_requests,
+            max_recorded_requests=self._config.max_recorded_requests,
+        )
 
     def start(self) -> None:
         """Create a browser for this instance and context."""
         if not self.playwright:
             self.playwright = sync_playwright().start()
-
+            self._is_alive = True
             try:
-                if self._config.cdp_url:  # pragma: no cover
-                    self.browser = self.playwright.chromium.connect_over_cdp(endpoint_url=self._config.cdp_url)
-                    if not self._config.proxy_rotator:
-                        assert self.browser is not None
-                        self.context = self.browser.new_context(**self._context_options)
-                elif self._config.proxy_rotator:
-                    self.browser = self.playwright.chromium.launch(**self._browser_options)
-                else:
-                    persistent_options = (
-                        self._browser_options | self._context_options | {"user_data_dir": self._user_data_dir}
-                    )
-                    self.context = self.playwright.chromium.launch_persistent_context(**persistent_options)
-
+                self._create_context()
                 if self.context:
                     self.context = self._initialize_context(self._config, self.context)
-
-                self._is_alive = True
-            except Exception:
-                # Clean up playwright if browser setup fails
-                self.playwright.stop()
-                self.playwright = None
+            except BaseException:
+                with suppress(Exception):
+                    self.close()
                 raise
         else:
             raise RuntimeError("Session has been already started")
+
+    def _create_context(self) -> None:
+        if self._config.proxy_rotator:
+            self.browser = self.playwright.chromium.launch(**self._browser_options)
+        else:
+            self.context = self.playwright.chromium.launch_persistent_context(
+                **(self._browser_options | self._context_options | {"user_data_dir": self._user_data_dir})
+            )
 
     def _cloudflare_solver(self, page: Page, _attempts: int = 0) -> None:  # pragma: no cover
         """Solve the cloudflare challenge displayed on the playwright page passed
@@ -112,18 +112,43 @@ class StealthySession(SyncSession, StealthySessionMixin):
         :param _attempts: The number of solve attempts done so far, used internally to cap the retries.
         :return:
         """
-        self._wait_for_networkidle(page, timeout=5000)
-        challenge_type = self._detect_cloudflare(ResponseFactory._get_page_content(page))
+        if _attempts:
+            self._wait_for_networkidle(page, timeout=5000)
+        deadline = monotonic() + 5
+        challenge_type = None
+        for poll in range(51):
+            if not poll % 5 or monotonic() >= deadline:
+                challenge_type = self._detect_cloudflare(ResponseFactory._get_page_content(page))
+            if challenge_type and (challenge_type != "embedded" or page.frame(url=__CF_PATTERN__) is not None):
+                break
+            if _attempts or poll == 50 or (remaining := deadline - monotonic()) <= 0:
+                challenge_type = None
+                break
+            page.wait_for_timeout(min(100, remaining * 1000))
         if not challenge_type:
-            log.error("No Cloudflare challenge found.")
+            log.info("No Cloudflare challenge found.")
             return None
         elif _attempts >= __CF_MAX_SOLVE_ATTEMPTS__:
             log.error(f"Failed to solve the Cloudflare challenge after {_attempts} attempts, returning the page as is")
             return None
         else:
             log.info(f'The turnstile version discovered is "{challenge_type}"')
+            if challenge_type == "embedded":
+                iframe = page.frame(url=__CF_PATTERN__)
+                if iframe is None:
+                    return None
+                self._wait_for_page_stability(iframe, True, False)
+                try:
+                    iframe.locator('input[type="checkbox"]').click(timeout=10000, delay=randint(100, 200))
+                except PlaywrightTimeoutError:
+                    return None
+                self._wait_for_networkidle(page, timeout=5000)
+                self._wait_for_page_stability(page, True, False)
+                return None
             if challenge_type == "non-interactive":
-                while self._detect_cloudflare(ResponseFactory._get_page_content(page)) == "non-interactive":
+                for _ in range(10):
+                    if self._detect_cloudflare(ResponseFactory._get_page_content(page)) != "non-interactive":
+                        break
                     log.info("Waiting for Cloudflare wait page to disappear.")
                     page.wait_for_timeout(1000)
                     page.wait_for_load_state()
@@ -150,9 +175,12 @@ class StealthySession(SyncSession, StealthySessionMixin):
                     self._wait_for_page_stability(iframe, True, False)
 
                     if challenge_type != "embedded":
-                        while not iframe.frame_element().is_visible():
-                            # Double-checking that the iframe is loaded
+                        for _ in range(20):
+                            if iframe.frame_element().is_visible():
+                                break
                             page.wait_for_timeout(500)
+                        else:
+                            return self._cloudflare_solver(page, _attempts + 1)
 
                     outer_box = iframe.frame_element().bounding_box()
 
@@ -161,7 +189,9 @@ class StealthySession(SyncSession, StealthySessionMixin):
                         log.info("Cloudflare captcha is solved")
                         return None
 
-                    outer_box = page.locator(box_selector).last.bounding_box()
+                    if elements := page.locator(box_selector).last.element_handles():
+                        outer_box = elements[0].bounding_box()
+                        elements[0].dispose()
                     if not outer_box:
                         page.wait_for_timeout(1000)
                         return self._cloudflare_solver(page, _attempts + 1)
@@ -196,7 +226,7 @@ class StealthySession(SyncSession, StealthySessionMixin):
         """Opens up the browser and do your request based on your chosen options.
 
         :param url: The Target url.
-        :param google_search: Enabled by default, Scrapling will set a Google referer header.
+        :param google_search: Disabled by default. Scrapling will set a Google referer header.
         :param timeout: The timeout in milliseconds that is used in all operations and waits through the page. The default is 30,000
         :param wait: The time (milliseconds) the fetcher will wait after everything finishes before closing the page and returning the ` Response ` object.
         :param page_action: Added for automation. A function that takes the `page` object, runs after navigation, and does the automation you need.
@@ -208,17 +238,22 @@ class StealthySession(SyncSession, StealthySessionMixin):
         :param wait_selector: Wait for a specific CSS selector to be in a specific state.
         :param wait_selector_state: The state to wait for the selector given with `wait_selector`. The default state is `attached`.
         :param network_idle: Wait for the page until there are no network connections for at least 500 ms.
-        :param load_dom: Enabled by default, wait for all JavaScript on page(s) to fully load and execute.
+        :param load_dom: Disabled by default. Wait for both the page's full `load` state (all resources and scripts) and `domcontentloaded`.
+        :param pierce_shadow: Include open Shadow DOM content in the response HTML. Defaults to False.
         :param solve_cloudflare: Solves all types of the Cloudflare's Turnstile/Interstitial challenges before returning the response to you.
         :param selector_config: The arguments that will be passed in the end while creating the final Selector's class.
         :param proxy: Static proxy to override rotator and session proxy. A new browser context will be created and used with it.
         :return: A `Response` object.
         """
         static_proxy = kwargs.pop("proxy", None)
+        if not self._owns_context:
+            static_proxy = None
 
         params = _validate(kwargs, self, StealthConfig)
         if not self._is_alive:  # pragma: no cover
             raise RuntimeError("Context manager has been closed")
+        if self._block_private_ips:
+            validate_url(url)
 
         request_headers_keys = {h.lower() for h in params.extra_headers.keys()} if params.extra_headers else set()
         referer = (
@@ -233,17 +268,16 @@ class StealthySession(SyncSession, StealthySessionMixin):
                 proxy = static_proxy
 
             with self._page_generator(
-                params.timeout, params.extra_headers, params.disable_resources, proxy, params.blocked_domains
+                params.timeout,
+                params.extra_headers,
+                params.disable_resources,
+                proxy,
+                params.blocked_domains,
+                block_ads=self._config.block_ads,
             ) as page_info:
                 final_response: List = [None]
-                xhr_captured: List = []
                 page = page_info.page
-                handler = self._create_response_handler(
-                    page_info,
-                    final_response,
-                    xhr_pattern=self._config.capture_xhr,
-                    xhr_container=xhr_captured,
-                )
+                handler = self._create_response_handler(page_info, final_response)
                 page.on("response", handler)
                 try:
                     if params.page_setup:
@@ -253,7 +287,7 @@ class StealthySession(SyncSession, StealthySessionMixin):
                             log.error(f"Error executing page_setup: {e}")
 
                     try:
-                        first_response = page.goto(url, referer=referer)
+                        first_response = page.goto(url, referer=referer, wait_until="domcontentloaded")
                         self._wait_for_page_stability(page, params.load_dom, params.network_idle)
 
                         if not first_response:
@@ -286,7 +320,7 @@ class StealthySession(SyncSession, StealthySessionMixin):
                             final_response[0],
                             params.selector_config,
                             meta={"proxy": proxy},
-                            xhr_captured=xhr_captured,
+                            pierce_shadow=params.pierce_shadow,
                         )
                         return response
 
@@ -325,6 +359,8 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
     def __init__(self, **kwargs: Unpack[StealthSession]):
         """A Browser session manager with page pooling, it's using a persistent browser Context by default with a temporary user profile directory.
 
+        :param record_requests: Save completed browser requests and responses. Failed or unfinished requests are omitted. Defaults to False.
+        :param max_recorded_requests: Maximum retained requests per session. Defaults to 1000; older entries are removed.
         :param headless: Run the browser in headless/hidden (default), or headful/visible mode.
         :param disable_resources: Drop requests for unnecessary resources for a speed boost.
             Requests dropped are of type `font`, `image`, `media`, `beacon`, `object`, `imageset`, `texttrack`, `websocket`, `csp_report`, and `stylesheet`.
@@ -347,9 +383,9 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
         :param hide_canvas: Add random noise to canvas operations to prevent fingerprinting.
         :param block_webrtc: Forces WebRTC to respect proxy settings to prevent local IP address leak.
         :param allow_webgl: Enabled by default. Disabling it disables WebGL and WebGL 2.0 support entirely. Disabling WebGL is not recommended as many WAFs now check if WebGL is enabled.
-        :param load_dom: Enabled by default, wait for all JavaScript on page(s) to fully load and execute.
-        :param cdp_url: Instead of launching a new browser instance, connect to this CDP URL to control real browsers through CDP.
-        :param google_search: Enabled by default, Scrapling will set a Google referer header.
+        :param load_dom: Disabled by default. Wait for both the page's full `load` state (all resources and scripts) and `domcontentloaded`.
+        :param pierce_shadow: Include open Shadow DOM content in the response HTML. Defaults to False.
+        :param google_search: Disabled by default. Scrapling will set a Google referer header.
         :param extra_headers: A dictionary of extra headers to add to the request. _The referer set by `google_search` takes priority over the referer set here if used together._
         :param proxy: The proxy to be used with requests, it can be a string or a dictionary with the keys 'server', 'username', and 'password' only.
         :param user_data_dir: Path to a User Data Directory, which stores browser session data like cookies and local storage. The default is to create a temporary directory.
@@ -358,37 +394,35 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
         :param additional_args: Additional arguments to be passed to Playwright's context as additional settings, and it takes higher priority than Scrapling's settings.
         """
         self.__validate__(**kwargs)
-        super().__init__(max_pages=self._config.max_pages)
+        super().__init__(
+            max_pages=self._config.max_pages,
+            record_requests=self._config.record_requests,
+            max_recorded_requests=self._config.max_recorded_requests,
+        )
 
     async def start(self) -> None:
         """Create a browser for this instance and context."""
         if not self.playwright:
             self.playwright = await async_playwright().start()
+            self._is_alive = True
             try:
-                if self._config.cdp_url:
-                    self.browser = await self.playwright.chromium.connect_over_cdp(endpoint_url=self._config.cdp_url)
-                    if not self._config.proxy_rotator:
-                        assert self.browser is not None
-                        self.context = await self.browser.new_context(**self._context_options)
-                elif self._config.proxy_rotator:
-                    self.browser = await self.playwright.chromium.launch(**self._browser_options)
-                else:
-                    persistent_options = (
-                        self._browser_options | self._context_options | {"user_data_dir": self._user_data_dir}
-                    )
-                    self.context = await self.playwright.chromium.launch_persistent_context(**persistent_options)
-
+                await self._create_context()
                 if self.context:
                     self.context = await self._initialize_context(self._config, self.context)
-
-                self._is_alive = True
-            except Exception:
-                # Clean up playwright if browser setup fails
-                await self.playwright.stop()
-                self.playwright = None
+            except BaseException:
+                with suppress(Exception):
+                    await self.close()
                 raise
         else:
             raise RuntimeError("Session has been already started")
+
+    async def _create_context(self) -> None:
+        if self._config.proxy_rotator:
+            self.browser = await self.playwright.chromium.launch(**self._browser_options)
+        else:
+            self.context = await self.playwright.chromium.launch_persistent_context(
+                **(self._browser_options | self._context_options | {"user_data_dir": self._user_data_dir})
+            )
 
     async def _cloudflare_solver(self, page: async_Page, _attempts: int = 0) -> None:  # pragma: no cover
         """Solve the cloudflare challenge displayed on the playwright page passed
@@ -397,18 +431,46 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
         :param _attempts: The number of solve attempts done so far, used internally to cap the retries.
         :return:
         """
-        await self._wait_for_networkidle(page, timeout=5000)
-        challenge_type = self._detect_cloudflare(await ResponseFactory._get_async_page_content(page))
+        if _attempts:
+            await self._wait_for_networkidle(page, timeout=5000)
+        deadline = monotonic() + 5
+        challenge_type = None
+        for poll in range(51):
+            if not poll % 5 or monotonic() >= deadline:
+                challenge_type = self._detect_cloudflare(await ResponseFactory._get_async_page_content(page))
+            if challenge_type and (challenge_type != "embedded" or page.frame(url=__CF_PATTERN__) is not None):
+                break
+            if _attempts or poll == 50 or (remaining := deadline - monotonic()) <= 0:
+                challenge_type = None
+                break
+            await page.wait_for_timeout(min(100, remaining * 1000))
         if not challenge_type:
-            log.error("No Cloudflare challenge found.")
+            log.info("No Cloudflare challenge found.")
             return None
         elif _attempts >= __CF_MAX_SOLVE_ATTEMPTS__:
             log.error(f"Failed to solve the Cloudflare challenge after {_attempts} attempts, returning the page as is")
             return None
         else:
             log.info(f'The turnstile version discovered is "{challenge_type}"')
+            if challenge_type == "embedded":
+                iframe = page.frame(url=__CF_PATTERN__)
+                if iframe is None:
+                    return None
+                await self._wait_for_page_stability(iframe, True, False)
+                try:
+                    await iframe.locator('input[type="checkbox"]').click(timeout=10000, delay=randint(100, 200))
+                except PlaywrightTimeoutError:
+                    return None
+                await self._wait_for_networkidle(page, timeout=5000)
+                await self._wait_for_page_stability(page, True, False)
+                return None
             if challenge_type == "non-interactive":
-                while self._detect_cloudflare(await ResponseFactory._get_async_page_content(page)) == "non-interactive":
+                for _ in range(10):
+                    if (
+                        self._detect_cloudflare(await ResponseFactory._get_async_page_content(page))
+                        != "non-interactive"
+                    ):
+                        break
                     log.info("Waiting for Cloudflare wait page to disappear.")
                     await page.wait_for_timeout(1000)
                     await page.wait_for_load_state()
@@ -435,9 +497,12 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                     await self._wait_for_page_stability(iframe, True, False)
 
                     if challenge_type != "embedded":
-                        while not await (await iframe.frame_element()).is_visible():
-                            # Double-checking that the iframe is loaded
+                        for _ in range(20):
+                            if await (await iframe.frame_element()).is_visible():
+                                break
                             await page.wait_for_timeout(500)
+                        else:
+                            return await self._cloudflare_solver(page, _attempts + 1)
 
                     outer_box = await (await iframe.frame_element()).bounding_box()
 
@@ -446,7 +511,9 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                         log.info("Cloudflare captcha is solved")
                         return None
 
-                    outer_box = await page.locator(box_selector).last.bounding_box()
+                    if elements := await page.locator(box_selector).last.element_handles():
+                        outer_box = await elements[0].bounding_box()
+                        await elements[0].dispose()
                     if not outer_box:
                         await page.wait_for_timeout(1000)
                         return await self._cloudflare_solver(page, _attempts + 1)
@@ -483,7 +550,7 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
         """Opens up the browser and do your request based on your chosen options.
 
         :param url: The Target url.
-        :param google_search: Enabled by default, Scrapling will set a Google referer header.
+        :param google_search: Disabled by default. Scrapling will set a Google referer header.
         :param timeout: The timeout in milliseconds that is used in all operations and waits through the page. The default is 30,000
         :param wait: The time (milliseconds) the fetcher will wait after everything finishes before closing the page and returning the ` Response ` object.
         :param page_action: Added for automation. A function that takes the `page` object, runs after navigation, and does the automation you need.
@@ -495,18 +562,23 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
         :param wait_selector: Wait for a specific CSS selector to be in a specific state.
         :param wait_selector_state: The state to wait for the selector given with `wait_selector`. The default state is `attached`.
         :param network_idle: Wait for the page until there are no network connections for at least 500 ms.
-        :param load_dom: Enabled by default, wait for all JavaScript on page(s) to fully load and execute.
+        :param load_dom: Disabled by default. Wait for both the page's full `load` state (all resources and scripts) and `domcontentloaded`.
+        :param pierce_shadow: Include open Shadow DOM content in the response HTML. Defaults to False.
         :param solve_cloudflare: Solves all types of the Cloudflare's Turnstile/Interstitial challenges before returning the response to you.
         :param selector_config: The arguments that will be passed in the end while creating the final Selector's class.
         :param proxy: Static proxy to override rotator and session proxy. A new browser context will be created and used with it.
         :return: A `Response` object.
         """
         static_proxy = kwargs.pop("proxy", None)
+        if not self._owns_context:
+            static_proxy = None
 
         params = _validate(kwargs, self, StealthConfig)
 
         if not self._is_alive:  # pragma: no cover
             raise RuntimeError("Context manager has been closed")
+        if self._block_private_ips:
+            validate_url(url)
 
         request_headers_keys = {h.lower() for h in params.extra_headers.keys()} if params.extra_headers else set()
         referer = (
@@ -521,17 +593,16 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                 proxy = static_proxy
 
             async with self._page_generator(
-                params.timeout, params.extra_headers, params.disable_resources, proxy, params.blocked_domains
+                params.timeout,
+                params.extra_headers,
+                params.disable_resources,
+                proxy,
+                params.blocked_domains,
+                block_ads=self._config.block_ads,
             ) as page_info:
                 final_response: List = [None]
-                xhr_captured: List = []
                 page = page_info.page
-                handler = self._create_response_handler(
-                    page_info,
-                    final_response,
-                    xhr_pattern=self._config.capture_xhr,
-                    xhr_container=xhr_captured,
-                )
+                handler = self._create_response_handler(page_info, final_response)
                 page.on("response", handler)
                 try:
                     if params.page_setup:
@@ -541,7 +612,7 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                             log.error(f"Error executing page_setup: {e}")
 
                     try:
-                        first_response = await page.goto(url, referer=referer)
+                        first_response = await page.goto(url, referer=referer, wait_until="domcontentloaded")
                         await self._wait_for_page_stability(page, params.load_dom, params.network_idle)
 
                         if not first_response:
@@ -574,7 +645,7 @@ class AsyncStealthySession(AsyncSession, StealthySessionMixin):
                             final_response[0],
                             params.selector_config,
                             meta={"proxy": proxy},
-                            xhr_captured=xhr_captured,
+                            pierce_shadow=params.pierce_shadow,
                         )
                         return response
 
