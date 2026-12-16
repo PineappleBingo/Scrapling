@@ -1,4 +1,3 @@
-from os import environ
 from pathlib import Path
 from subprocess import check_output
 from sys import executable as python_executable
@@ -9,7 +8,7 @@ from scrapling.engines.toolbelt.custom import Response
 from scrapling.core.utils._shell import _CookieParser, _ParseHeaders
 from scrapling.core._types import List, Optional, Dict, Tuple, Any, Callable
 
-from orjson import loads as json_loads, JSONDecodeError
+from scrapling.core._json import loads as json_loads, JSONDecodeError
 
 try:
     from click import command, option, Choice, group, argument, version_option, UsageError
@@ -56,7 +55,7 @@ def __Request_and_Save(
         output_path = Path.cwd() / output_file
 
     if ai_targeted:
-        kwargs.setdefault("block_ads", True)
+        kwargs["block_ads"] = True
     response = fetcher_func(url, **kwargs)
     Convertor.write_content_to_file(response, str(output_path), css_selector, main_content_only=ai_targeted)
     log.info(f"Content successfully saved to '{output_path}'")
@@ -93,7 +92,7 @@ def __BuildRequest(headers: List[str], cookies: str, params: str, json: Optional
         "headers": parsed_headers if parsed_headers else None,
         "cookies": parsed_cookies if parsed_cookies else None,
     }
-    if parsed_json:
+    if parsed_json is not None:
         request_kwargs["json"] = parsed_json
     if parsed_params:
         request_kwargs["params"] = parsed_params
@@ -120,18 +119,18 @@ def __BuildRequest(headers: List[str], cookies: str, params: str, json: Optional
 def install(force):  # pragma: no cover
     if force or not __PACKAGE_DIR__.joinpath(".scrapling_dependencies_installed").exists():
         __Execute(
-            [python_executable, "-m", "playwright", "install", "chromium"],
-            "Playwright browsers",
+            [python_executable, "-m", "patchright", "install", "chromium"],
+            "Installing browsers",
         )
         __Execute(
             [
                 python_executable,
                 "-m",
-                "playwright",
+                "patchright",
                 "install-deps",
                 "chromium",
             ],
-            "Playwright dependencies",
+            "Installing browsers dependencies",
         )
         from tld.utils import update_tld_names
 
@@ -160,12 +159,6 @@ def install(force):  # pragma: no cover
     "--port", type=int, default=8000, help="The port to use if streamable-http transport is enabled (Default: 8000)"
 )
 @option(
-    "--executable-path",
-    type=str,
-    default=None,
-    help="Path to a custom Chromium-compatible browser executable for browser-based MCP tools",
-)
-@option(
     "--auth-token",
     type=str,
     default=None,
@@ -186,10 +179,10 @@ def install(force):  # pragma: no cover
     help="Serve the streamable-http transport without authentication (not recommended). Without it, `--http` "
     "refuses to start unless a token is given",
 )
-def mcp(http, host, port, executable_path, auth_token, allowed_host, no_auth):
+def mcp(http, host, port, auth_token, allowed_host, no_auth):
     from scrapling.core.ai import ScraplingMCPServer
 
-    server = ScraplingMCPServer(executable_path=executable_path, auth_token=auth_token)
+    server = ScraplingMCPServer(auth_token=auth_token)
     try:
         server.serve(http, host, port, allowed_hosts=allowed_host, allow_unauthenticated=no_auth)
     except ValueError as e:
@@ -291,19 +284,13 @@ def _common_http_options(f):
 
 
 def _common_browser_options(f):
-    """Apply shared Click options for browser-based commands (fetch/stealthy_fetch)."""
+    """Apply Click options for browser fetching."""
     decorators = [
         option(
             "--ai-targeted",
             is_flag=True,
             default=False,
             help="Extract only main content and sanitize hidden elements for AI consumption (default: False)",
-        ),
-        option(
-            "--executable-path",
-            type=str,
-            default=None,
-            help="Path to a custom Chromium-compatible browser executable. Falls back to the SCRAPLING_EXECUTABLE_PATH environment variable when not set.",
         ),
         option(
             "--extra-headers",
@@ -335,6 +322,11 @@ def _common_browser_options(f):
             type=int,
             default=30000,
             help="Timeout in milliseconds (default: 30000)",
+        ),
+        option(
+            "--pierce-shadow/--no-pierce-shadow",
+            default=False,
+            help="Include open Shadow DOM content (default: False)",
         ),
         option(
             "--network-idle/--no-network-idle",
@@ -543,6 +535,7 @@ def __build_browser_kwargs(
     headless,
     disable_resources,
     network_idle,
+    pierce_shadow,
     timeout,
     wait,
     wait_selector,
@@ -552,13 +545,13 @@ def __build_browser_kwargs(
     parsed_headers,
     dns_over_https,
     block_ads,
-    executable_path,
 ) -> Dict[str, Any]:
     """Build shared kwargs dict for browser-based commands."""
     kwargs: Dict[str, Any] = {
         "headless": headless,
         "disable_resources": disable_resources,
         "network_idle": network_idle,
+        "pierce_shadow": pierce_shadow,
         "timeout": timeout,
         "locale": locale,
         "real_chrome": real_chrome,
@@ -573,55 +566,7 @@ def __build_browser_kwargs(
         kwargs["proxy"] = proxy
     if parsed_headers:
         kwargs["extra_headers"] = parsed_headers
-    executable_path = executable_path or environ.get("SCRAPLING_EXECUTABLE_PATH") or None
-    if executable_path:
-        kwargs["executable_path"] = executable_path
     return kwargs
-
-
-@extract.command(help=f"Use DynamicFetcher to fetch content with browser automation.\n\n{__OUTPUT_FILE_HELP__}")
-@argument("url", required=True)
-@argument("output_file", required=True)
-@_common_browser_options
-def fetch(
-    url,
-    output_file,
-    headless,
-    disable_resources,
-    network_idle,
-    timeout,
-    wait,
-    css_selector,
-    wait_selector,
-    locale,
-    real_chrome,
-    proxy,
-    extra_headers,
-    ai_targeted,
-    executable_path,
-    dns_over_https,
-    block_ads,
-):
-    """Opens up a browser and fetch content using DynamicFetcher."""
-    parsed_headers, _ = _ParseHeaders(extra_headers, False)
-    kwargs = __build_browser_kwargs(
-        headless,
-        disable_resources,
-        network_idle,
-        timeout,
-        wait,
-        wait_selector,
-        locale,
-        real_chrome,
-        proxy,
-        parsed_headers,
-        dns_over_https,
-        block_ads,
-        executable_path,
-    )
-    from scrapling.fetchers import DynamicFetcher
-
-    __Request_and_Save(DynamicFetcher.fetch, url, output_file, css_selector, ai_targeted=ai_targeted, **kwargs)
 
 
 @extract.command(help=f"Use StealthyFetcher to fetch content with advanced stealth features.\n\n{__OUTPUT_FILE_HELP__}")
@@ -644,12 +589,13 @@ def fetch(
     help="Add noise to canvas operations (default: False)",
 )
 @_common_browser_options
-def stealthy_fetch(
+def fetch(
     url,
     output_file,
     headless,
     disable_resources,
     network_idle,
+    pierce_shadow,
     timeout,
     wait,
     css_selector,
@@ -663,7 +609,6 @@ def stealthy_fetch(
     allow_webgl,
     hide_canvas,
     ai_targeted,
-    executable_path,
     dns_over_https,
     block_ads,
 ):
@@ -673,6 +618,7 @@ def stealthy_fetch(
         headless,
         disable_resources,
         network_idle,
+        pierce_shadow,
         timeout,
         wait,
         wait_selector,
@@ -682,7 +628,6 @@ def stealthy_fetch(
         parsed_headers,
         dns_over_https,
         block_ads,
-        executable_path,
     )
     kwargs.update(
         {

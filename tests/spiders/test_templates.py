@@ -1,6 +1,10 @@
 """Tests for `CrawlSpider` and `CrawlRule`."""
 
 import pickle
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+from typing import Iterator
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -21,11 +25,11 @@ HTML = """
 """
 
 
-def _make_response(url: str = "https://example.com/") -> Response:
-    """Build a Response with a Request attached so `response.follow()` works."""
+def _make_response(url: str = "https://example.com/", html: str = HTML) -> Response:
+    """Build a Response with an attached Request."""
     resp = Response(
         url=url,
-        content=HTML,
+        content=html,
         status=200,
         reason="OK",
         cookies={},
@@ -51,7 +55,105 @@ async def _collect(agen: AsyncGenerator) -> list:
     return [item async for item in agen]
 
 
+@pytest.fixture
+def linked_pages() -> Iterator[tuple[str, list[str]]]:
+    """Serve a local index with valid article links around one malformed URL."""
+    visited: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            """Return the index or the requested article."""
+            visited.append(self.path)
+            body = (
+                '<a href="/before">before</a><a href="http://[broken">bad</a><a href="/after">after</a>'
+                if self.path == "/"
+                else f"<h1>{self.path[1:]}</h1>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            """Keep the test server quiet."""
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/", visited
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 class TestCrawlSpider:
+    @pytest.mark.asyncio
+    async def test_malformed_link_does_not_drop_articles(self, linked_pages: tuple[str, list[str]]) -> None:
+        """A real HTTP crawl must fetch both valid articles despite a bad href."""
+        index_url, visited = linked_pages
+
+        class PagesSpider(CrawlSpider):
+            name = "malformed-links"
+            start_urls = [index_url]
+
+            def rules(self) -> list[CrawlRule]:
+                """Follow the index links to article callbacks."""
+                return [CrawlRule(LinkExtractor(), callback=self.parse_article)]
+
+            async def parse_article(self, response: Response) -> AsyncGenerator[Dict[str, Any], None]:
+                """Extract an item from each article reached over HTTP."""
+                yield {"title": response.css("h1::text").get()}
+
+        items = [item async for item in PagesSpider().stream()]
+        assert sorted(item["title"] for item in items) == ["after", "before"]
+        assert sorted(visited) == ["/", "/after", "/before"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "strategy, order", [("bfs", ["/", "/a", "/b", "/a/1", "/b/1"]), ("dfs", ["/", "/b", "/b/1", "/a", "/a/1"])]
+    )
+    async def test_crawl_strategy_with_callbacks(self, strategy, order):
+        pages = {
+            "/": '<a href="/a">A</a><a href="/b">B</a>',
+            "/a": '<a href="/a/1">A1</a>',
+            "/b": '<a href="/b/1">B1</a>',
+            "/a/1": '<a href="/">Home</a>',
+            "/b/1": '<a href="/">Home</a>',
+        }
+
+        async def fetch(url, **kwargs):
+            return _make_response(url, pages[url.removeprefix("https://example.com")])
+
+        session = AsyncMock()
+        session._is_alive = False
+        session.fetch.side_effect = fetch
+
+        class OrderedSpider(CrawlSpider):
+            name = "ordered"
+            start_urls = ["https://example.com/"]
+            concurrent_requests = 1
+            crawl_strategy = strategy
+
+            def configure_sessions(self, manager):
+                manager.add("graph", session)
+
+            def rules(self):
+                return [CrawlRule(LinkExtractor(), callback=self.parse_page)]
+
+            async def parse_page(self, response):
+                yield {"url": response.url}
+                async for request in self.parse(response):
+                    yield request
+
+        items = [item async for item in OrderedSpider().stream()]
+        urls = [f"https://example.com{path}" for path in order]
+        assert [call.kwargs["url"] for call in session.fetch.await_args_list] == urls
+        assert [item["url"] for item in items] == urls[1:]
+        session.__aexit__.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_empty_rules_yields_nothing(self):
         class S(CrawlSpider):
@@ -61,6 +163,21 @@ class TestCrawlSpider:
         spider = S()
         out = await _collect(spider.parse(_make_response()))
         assert out == []
+
+    @pytest.mark.asyncio
+    async def test_follow_and_crawl_use_document_base(self) -> None:
+        class PagesSpider(_TestSpider):
+            def rules(self) -> list[CrawlRule]:
+                return [CrawlRule(LinkExtractor(allow_domains="cdn.test", restrict_css="body"))]
+
+        page = _make_response(
+            "https://example.test/forum/page",
+            '<head><base href="//cdn.test/articles/"></head><body><a href="first">First</a></body>',
+        )
+        request = page.follow("first")
+        assert request.url == "https://cdn.test/articles/first"
+        assert request._session_kwargs["headers"]["referer"] == page.url
+        assert [r.url for r in await _collect(PagesSpider().parse(page))] == [request.url]
 
     @pytest.mark.asyncio
     async def test_single_rule_yields_matching_links(self):
@@ -106,11 +223,8 @@ class TestCrawlSpider:
         assert all(r.callback == spider.parse_post for r in out)
 
     @pytest.mark.asyncio
-    async def test_rule_with_no_callback_leaves_request_callback_none(self):
-        # When CrawlRule.callback is None, response.follow() inherits the original
-        # request's callback. The original request was created with callback=None,
-        # so the resulting request's callback should also be None (engine then
-        # falls back to spider.parse).
+    @pytest.mark.parametrize("inherit_callback", [False, True])
+    async def test_rule_with_no_callback_inherits_request_callback(self, inherit_callback):
         class S(CrawlSpider):
             name = "s"
             start_urls = ["https://example.com/"]
@@ -119,8 +233,12 @@ class TestCrawlSpider:
                 return [CrawlRule(LinkExtractor(allow=r"/posts/"))]
 
         spider = S()
-        out = await _collect(spider.parse(_make_response()))
-        assert all(r.callback is None for r in out)
+        response = _make_response()
+        callback = _TestSpider().parse_post if inherit_callback else None
+        response.request = Request(response.url, callback=callback)
+        out = await _collect(spider.parse(response))
+        assert out
+        assert all(r.callback == callback for r in out)
 
     @pytest.mark.asyncio
     async def test_process_request_invoked(self):
@@ -223,8 +341,3 @@ class TestCrawlRule:
         assert rule.callback is None
         assert rule.priority is None
         assert rule.process_request is None
-
-    def test_callback_accepts_callable(self):
-        spider = _TestSpider()
-        rule = CrawlRule(LinkExtractor(), callback=spider.parse_post)
-        assert rule.callback == spider.parse_post

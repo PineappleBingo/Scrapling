@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 
 __all__ = ["LinkExtractor"]
-valid_schemas = {"http", "https", "file"}
+valid_schemas = {"http", "https"}
 
 
 IGNORED_EXTENSIONS = {
@@ -154,13 +154,16 @@ def _url_extension(url: str) -> str:
     return extensions[0] if extensions else ""
 
 
-def _url_extensions(url: str) -> Tuple[str, ...]:
-    path = urlsplit(url).path
+def _path_extensions(path: str) -> Tuple[str, ...]:
     _, _, last = path.rpartition("/")
     if "." not in last:
         return ()
     parts = last.lower().split(".")
     return tuple(".".join(parts[i:]) for i in range(1, len(parts)) if parts[i])
+
+
+def _url_extensions(url: str) -> Tuple[str, ...]:
+    return _path_extensions(urlsplit(url).path)
 
 
 def _filler(x):
@@ -232,11 +235,12 @@ class LinkExtractor:
         if self.restrict_css:
             for cs in self.restrict_css:
                 scopes.extend(response.css(cs))
-        if not scopes:
+        # Only an unrestricted extractor reads the whole page; a restriction that matches nothing yields no links
+        if not self.restrict_xpath and not self.restrict_css:
             scopes = [response]
 
         out: List[str] = []
-        search_selector = "| ".join([f".//{tag}/@{attr}" for tag in self.tags for attr in self.attrs])
+        search_selector = "| ".join([f"descendant-or-self::{tag}/@{attr}" for tag in self.tags for attr in self.attrs])
         for scope in scopes:
             for url in scope._root.xpath(search_selector):
                 if not url:
@@ -246,21 +250,23 @@ class LinkExtractor:
                     url = strip_html5_whitespace(url)
                     if not url:
                         continue
-                url = str(response.urljoin(url))
+                try:
+                    url = str(response.urljoin(url))
+                except ValueError:
+                    log.debug(f"Skipping the extraction of bad URL {url!r}")
+                    continue
                 url = self.process(url)
                 if not url:
                     continue
 
-                if self.canonicalize:
-                    url = canonicalize_url(url, keep_fragments=self.keep_fragment)
-
                 try:
+                    if self.canonicalize:
+                        url = canonicalize_url(url, keep_fragments=self.keep_fragment)
                     url = safe_url_string(url, encoding=response.encoding)
+                    if not self._url_passes(url):
+                        continue
                 except ValueError:
                     log.debug(f"Skipping the extraction of bad URL {url!r}")
-                    continue
-
-                if not self._url_passes(url):
                     continue
 
                 out.append(url)
@@ -275,15 +281,21 @@ class LinkExtractor:
         Used by `SitemapSpider` to dispatch sitemap URLs through `CrawlRule`s without
         needing a `Response`.
         """
-        if self.canonicalize:
-            url = canonicalize_url(url, keep_fragments=self.keep_fragment)
-        return self._url_passes(url)
-
-    def _url_passes(self, url: str) -> bool:
-        if url.split("://", 1)[0] not in valid_schemas:
+        try:
+            if self.canonicalize:
+                url = canonicalize_url(url, keep_fragments=self.keep_fragment)
+            return self._url_passes(url)
+        except ValueError:
+            log.debug(f"Skipping the extraction of bad URL {url!r}")
             return False
 
-        if self.deny_extensions and any(ext in self.deny_extensions for ext in _url_extensions(url)):
+    def _url_passes(self, url: str) -> bool:
+        parsed = urlsplit(url)
+        _ = parsed.port
+        if parsed.scheme not in valid_schemas or not parsed.hostname:
+            return False
+
+        if self.deny_extensions and any(ext in self.deny_extensions for ext in _path_extensions(parsed.path)):
             return False
 
         if self.allow and not any(p.search(url) for p in self.allow):
@@ -292,7 +304,7 @@ class LinkExtractor:
             return False
 
         if self.allow_domains or self.deny_domains:
-            host = (urlsplit(url).hostname or "").lower()
+            host = parsed.hostname.lower()
             if self.allow_domains and not any(host == d or host.endswith("." + d) for d in self.allow_domains):
                 return False
             if self.deny_domains and any(host == d or host.endswith("." + d) for d in self.deny_domains):

@@ -1,5 +1,7 @@
 """Tests for the Scheduler class."""
 
+import pickle
+
 import pytest
 
 from scrapling.spiders.request import Request
@@ -16,6 +18,61 @@ class TestSchedulerInit:
 
         assert len(scheduler) == 0
         assert scheduler.is_empty is True
+
+    @pytest.mark.parametrize("strategy", ["", "BFS", "random", None])
+    def test_invalid_crawl_strategy(self, strategy):
+        with pytest.raises(ValueError, match="crawl_strategy must be 'bfs' or 'dfs'"):
+            Scheduler(crawl_strategy=strategy)
+
+
+class TestSchedulerOrder:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("strategy, order", [("bfs", [0, 1, 4, 3]), ("dfs", [4, 1, 0, 3])])
+    async def test_arrival_order_preserves_priorities(self, strategy, order):
+        scheduler = Scheduler(crawl_strategy=strategy)
+        requests = [Request(f"https://example.com/{i}", priority=p) for i, p in enumerate([5, 5, 10, 1, 5])]
+        for request in requests[:4]:
+            await scheduler.enqueue(request)
+        first = await scheduler.dequeue()
+        assert first is requests[2]
+        scheduler.complete(first)
+        await scheduler.enqueue(requests[4])
+
+        for i in order:
+            request = await scheduler.dequeue()
+            assert request is requests[i]
+            scheduler.complete(request)
+
+        assert [request.priority for request in requests] == [5, 5, 10, 1, 5]
+        assert scheduler.is_empty
+        assert scheduler.snapshot()[0] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("strategy, order", [("bfs", [1, 2, 4, 0, 3]), ("dfs", [4, 2, 1, 3, 0])])
+    async def test_resume_keeps_order_and_unfinished_requests(self, strategy, order):
+        scheduler = Scheduler(crawl_strategy=strategy)
+        requests = [Request(f"https://example.com/{i}", priority=p) for i, p in enumerate([1, 5, 5, 1, 5])]
+        for request in requests[:4]:
+            await scheduler.enqueue(request)
+        unfinished = await scheduler.dequeue()
+        pending, seen = scheduler.snapshot()
+        assert unfinished in pending
+        data = pickle.loads(pickle.dumps(CheckpointData(requests=pending, seen=seen)))
+        saved_urls = [request.url for request in data.requests]
+        restored = Scheduler(crawl_strategy=strategy)
+        restored.restore(data)
+        assert [request.url for request in data.requests] == saved_urls
+        assert [request.url for request in restored.snapshot()[0]] == saved_urls
+        assert not await restored.enqueue(Request(requests[0].url))
+        await restored.enqueue(requests[4])
+
+        for i in order:
+            request = await restored.dequeue()
+            assert request.url == requests[i].url
+            restored.complete(request)
+
+        assert restored.is_empty
+        assert restored.snapshot()[0] == []
 
 
 class TestSchedulerEnqueue:
@@ -92,58 +149,6 @@ class TestSchedulerEnqueue:
 
 class TestSchedulerDequeue:
     """Test Scheduler dequeue functionality."""
-
-    @pytest.mark.asyncio
-    async def test_dequeue_returns_request(self):
-        """Test that dequeue returns the enqueued request."""
-        scheduler = Scheduler()
-        original = Request("https://example.com")
-
-        await scheduler.enqueue(original)
-        dequeued = await scheduler.dequeue()
-
-        assert dequeued.url == original.url
-
-    @pytest.mark.asyncio
-    async def test_dequeue_respects_priority_order(self):
-        """Test that higher priority requests are dequeued first."""
-        scheduler = Scheduler()
-
-        low = Request("https://example.com/low", priority=1)
-        high = Request("https://example.com/high", priority=10)
-        medium = Request("https://example.com/medium", priority=5)
-
-        await scheduler.enqueue(low)
-        await scheduler.enqueue(high)
-        await scheduler.enqueue(medium)
-
-        # Should get high priority first
-        first = await scheduler.dequeue()
-        assert first.url == "https://example.com/high"
-
-        second = await scheduler.dequeue()
-        assert second.url == "https://example.com/medium"
-
-        third = await scheduler.dequeue()
-        assert third.url == "https://example.com/low"
-
-    @pytest.mark.asyncio
-    async def test_dequeue_fifo_for_same_priority(self):
-        """Test FIFO ordering for requests with same priority."""
-        scheduler = Scheduler()
-
-        for i in range(3):
-            request = Request(f"https://example.com/{i}", priority=5)
-            await scheduler.enqueue(request)
-
-        first = await scheduler.dequeue()
-        second = await scheduler.dequeue()
-        third = await scheduler.dequeue()
-
-        # Should be in FIFO order since same priority
-        assert first.url == "https://example.com/0"
-        assert second.url == "https://example.com/1"
-        assert third.url == "https://example.com/2"
 
     @pytest.mark.asyncio
     async def test_dequeue_updates_length(self):
@@ -255,23 +260,6 @@ class TestSchedulerRestore:
     """Test Scheduler restore functionality from checkpoint."""
 
     @pytest.mark.asyncio
-    async def test_restore_requests(self):
-        """Test restoring requests from checkpoint data."""
-        scheduler = Scheduler()
-
-        checkpoint_requests = [
-            Request("https://example.com/1", priority=10),
-            Request("https://example.com/2", priority=5),
-        ]
-        checkpoint_seen = {b"fp1_bytes_padded!", b"fp2_bytes_padded!", b"fp3_bytes_padded!"}
-
-        data = CheckpointData(requests=checkpoint_requests, seen=checkpoint_seen)
-
-        scheduler.restore(data)
-
-        assert len(scheduler) == 2
-
-    @pytest.mark.asyncio
     async def test_restore_seen_set(self):
         """Test that restore sets up seen fingerprints."""
         scheduler = Scheduler()
@@ -286,27 +274,6 @@ class TestSchedulerRestore:
         # Verify seen set was restored
         _, seen = scheduler.snapshot()
         assert seen == {b"fp1_bytes_here_pad", b"fp2_bytes_here_pad"}
-
-    @pytest.mark.asyncio
-    async def test_restore_maintains_priority_order(self):
-        """Test that restored requests maintain priority order."""
-        scheduler = Scheduler()
-
-        # Requests should already be sorted by priority in checkpoint
-        checkpoint_requests = [
-            Request("https://example.com/high", priority=10),
-            Request("https://example.com/low", priority=1),
-        ]
-
-        data = CheckpointData(requests=checkpoint_requests, seen=set())
-        scheduler.restore(data)
-
-        # Dequeue should return high priority first
-        first = await scheduler.dequeue()
-        assert first.url == "https://example.com/high"
-
-        second = await scheduler.dequeue()
-        assert second.url == "https://example.com/low"
 
     @pytest.mark.asyncio
     async def test_restore_empty_checkpoint(self):
@@ -351,61 +318,9 @@ class TestSchedulerIntegration:
             assert orig_req.url == rest_req.url
             assert orig_req.priority == rest_req.priority
 
-    @pytest.mark.asyncio
-    async def test_partial_processing_then_checkpoint(self):
-        """Test checkpointing after partial processing."""
-        scheduler = Scheduler()
-
-        # Enqueue 5 requests
-        for i in range(5):
-            await scheduler.enqueue(Request(f"https://example.com/{i}"))
-
-        # Process 2
-        scheduler.complete(await scheduler.dequeue())
-        scheduler.complete(await scheduler.dequeue())
-
-        # Snapshot should show 3 pending, 5 seen
-        requests, seen = scheduler.snapshot()
-
-        assert len(requests) == 3
-        assert len(seen) == 5
-
-    @pytest.mark.asyncio
-    async def test_deduplication_after_restore(self):
-        """Test that deduplication works after restore."""
-        scheduler = Scheduler()
-
-        await scheduler.enqueue(Request("https://example.com", sid="s1"))
-
-        requests, seen = scheduler.snapshot()
-        data = CheckpointData(requests=requests, seen=seen)
-
-        # Restore to new scheduler
-        new_scheduler = Scheduler()
-        new_scheduler.restore(data)
-
-        # Try to add duplicate - should be filtered
-        result = await new_scheduler.enqueue(Request("https://example.com", sid="s1"))
-
-        assert result is False  # Duplicate filtered based on restored seen set
-
 
 class TestSchedulerInFlight:
     """Test in-flight tracking so checkpoints don't lose dequeued requests."""
-
-    @pytest.mark.asyncio
-    async def test_dequeue_keeps_request_tracked(self):
-        """Dequeue does not drop the request; it stays tracked until completed."""
-        scheduler = Scheduler()
-
-        await scheduler.enqueue(Request("https://example.com/1"))
-        await scheduler.enqueue(Request("https://example.com/2"))
-
-        request = await scheduler.dequeue()
-
-        requests, _ = scheduler.snapshot()
-        assert len(requests) == 2
-        assert request.url in {r.url for r in requests}
 
     @pytest.mark.asyncio
     async def test_complete_stops_tracking_request(self):
@@ -425,9 +340,10 @@ class TestSchedulerInFlight:
         assert requests == []
 
     @pytest.mark.asyncio
-    async def test_duplicate_instance_tracked_per_enqueue(self):
+    @pytest.mark.parametrize("strategy", ["bfs", "dfs"])
+    async def test_duplicate_instance_tracked_per_enqueue(self, strategy):
         """Re-enqueuing the same Request instance (dont_filter) tracks each copy."""
-        scheduler = Scheduler()
+        scheduler = Scheduler(crawl_strategy=strategy)
         request = Request("https://example.com/retry", dont_filter=True)
 
         await scheduler.enqueue(request)
@@ -440,6 +356,9 @@ class TestSchedulerInFlight:
         scheduler.complete(await scheduler.dequeue())
         requests, _ = scheduler.snapshot()
         assert len(requests) == 1
+
+        scheduler.complete(await scheduler.dequeue())
+        assert scheduler.snapshot()[0] == []
 
     @pytest.mark.asyncio
     async def test_in_flight_request_survives_checkpoint_resume(self):

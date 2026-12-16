@@ -1,3 +1,7 @@
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import pytest
 from unittest.mock import patch, MagicMock
 from curl_cffi.curl import CurlError
@@ -83,6 +87,57 @@ class TestFetcherSession:
             proxies_used = [call.kwargs["proxy"] for call in mocked_request.call_args_list]
             assert proxies_used == ["http://p1:8080", "http://p2:8080"]
 
+    def test_per_request_proxy_rotator_is_used(self):
+        """A per-request proxy_rotator must pick the proxy instead of being forwarded to curl_cffi"""
+        rotator = ProxyRotator(["http://p1:8080", "http://p2:8080"])
+
+        with FetcherSession(retries=2, retry_delay=0) as session:
+            with (
+                patch.object(session._curl_session, "request") as mocked_request,
+                patch("scrapling.engines.static.ResponseFactory.from_http_request", return_value=MagicMock()),
+            ):
+                mocked_request.side_effect = [CurlError("transient"), MagicMock()]
+                session.get("http://example.com", proxy_rotator=rotator)
+
+            assert all("proxy_rotator" not in call.kwargs for call in mocked_request.call_args_list)
+            proxies_used = [call.kwargs["proxy"] for call in mocked_request.call_args_list]
+            assert proxies_used == ["http://p1:8080", "http://p2:8080"]
+
+    @pytest.mark.parametrize(
+        "session_kwargs, request_kwargs",
+        [
+            ({"proxies": {"http": "http://p1:8080"}}, {"proxy_rotator": ProxyRotator(["http://p2:8080"])}),
+            ({}, {"proxies": {"http": "http://p1:8080"}, "proxy_rotator": ProxyRotator(["http://p2:8080"])}),
+            ({}, {"proxy": "http://p1:8080", "proxy_rotator": ProxyRotator(["http://p2:8080"])}),
+            (
+                {"proxies": {"http": "http://p1:8080"}},
+                {"proxy": "http://p2:8080", "proxy_rotator": ProxyRotator(["http://p3:8080"])},
+            ),
+            ({"proxy_rotator": ProxyRotator(["http://p2:8080"])}, {"proxies": {"http": "http://p1:8080"}}),
+        ],
+    )
+    def test_proxy_rotator_with_proxies_raises_value_error(self, session_kwargs, request_kwargs):
+        """A rotator and a `proxies` dict on the same request must fail like the constructor check, not in curl_cffi"""
+        with FetcherSession(**session_kwargs) as session:
+            with patch.object(session._curl_session, "request") as mocked_request:
+                with pytest.raises(ValueError, match="Cannot use 'proxy_rotator' together with 'proxy' or 'proxies'"):
+                    session.get("http://example.com", **request_kwargs)
+
+            mocked_request.assert_not_called()
+
+    def test_fetcher_client_accepts_per_request_proxy_rotator(self):
+        """`Fetcher.get(url, proxy_rotator=...)` goes through FetcherClient and must not raise TypeError"""
+        rotator = ProxyRotator(["http://p1:8080"])
+
+        with (
+            patch("scrapling.engines.static.CurlSession.request") as mocked_request,
+            patch("scrapling.engines.static.ResponseFactory.from_http_request", return_value=MagicMock()),
+        ):
+            FetcherClient().get("http://example.com", proxy_rotator=rotator)
+
+        assert "proxy_rotator" not in mocked_request.call_args.kwargs
+        assert mocked_request.call_args.kwargs["proxy"] == "http://p1:8080"
+
     @pytest.mark.parametrize("retries", [0, -1, None])
     def test_retries_below_one_still_sends_the_request(self, retries):
         """A session-level retries below 1 must still send the request once instead of skipping it"""
@@ -105,3 +160,49 @@ class TestFetcherSession:
                 session.get("http://example.com", retries=0)
 
             assert mocked_request.call_count == 1
+
+    def test_request_headers_replace_session_headers_regardless_of_case(self):
+        """The server must receive one value per header, the per-request one, whatever the case"""
+
+        class EchoHeaders(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(
+                    {
+                        "user_agent": self.headers.get_all("User-Agent") or [],
+                        "authorization": self.headers.get_all("Authorization") or [],
+                        "accept": self.headers.get_all("Accept") or [],
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), EchoHeaders)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        session_headers = {"User-Agent": "SessionUA/1.0", "Authorization": "Bearer SESSION", "Accept": "text/plain"}
+        try:
+            with FetcherSession(headers=session_headers) as session:
+                lowercase = session.get(url, headers={"user-agent": "RequestUA/2.0", "authorization": "Bearer REQUEST"})
+                same_case = session.get(url, headers={"User-Agent": "RequestUA/2.0"})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+        assert lowercase.json() == {
+            "user_agent": ["RequestUA/2.0"],
+            "authorization": ["Bearer REQUEST"],
+            "accept": ["text/plain"],
+        }
+        assert same_case.json() == {
+            "user_agent": ["RequestUA/2.0"],
+            "authorization": ["Bearer SESSION"],
+            "accept": ["text/plain"],
+        }

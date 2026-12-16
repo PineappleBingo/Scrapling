@@ -118,20 +118,30 @@ class TestCanFetch:
         assert await mgr.can_fetch("https://example.com/admin/secret", "s1") is True
 
     @pytest.mark.asyncio
-    async def test_non_200_response_allows_everything(self):
-        for status in [403, 404, 500, 503]:
+    async def test_4xx_response_allows_everything(self):
+        # Per RFC 9309 §2.3.1.3, a 4xx means no robots.txt restrictions exist.
+        for status in [400, 403, 404, 410, 451]:
             mgr = RobotsTxtManager(make_fetch_fn(status=status))
             result = await mgr.can_fetch("https://example.com/page", "s1")
             assert result is True, f"Expected True for HTTP {status}"
 
     @pytest.mark.asyncio
-    async def test_fetch_error_allows_everything(self):
+    async def test_5xx_response_disallows_everything(self):
+        # Per RFC 9309 §2.3.1.3, server errors are "unavailable" and should
+        # be treated as a full disallow while the failure lasts.
+        for status in [500, 502, 503, 504]:
+            mgr = RobotsTxtManager(make_fetch_fn(status=status))
+            result = await mgr.can_fetch("https://example.com/page", "s1")
+            assert result is False, f"Expected False for HTTP {status}"
+
+    @pytest.mark.asyncio
+    async def test_fetch_error_disallows_everything(self):
         async def failing_fetch(url: str, sid: str) -> MockResponse:
             raise ConnectionError("network failure")
 
         mgr = RobotsTxtManager(failing_fetch)
 
-        assert await mgr.can_fetch("https://example.com/page", "s1") is True
+        assert await mgr.can_fetch("https://example.com/page", "s1") is False
 
     @pytest.mark.asyncio
     async def test_wildcard_path_pattern(self):
@@ -141,11 +151,52 @@ class TestCanFetch:
         assert await mgr.can_fetch("https://example.com/report.pdf", "s1") is False
         assert await mgr.can_fetch("https://example.com/report.html", "s1") is True
 
+
+class TestFailureCaching:
+    """A deny-all result from a fetch failure is cached like any other
+    result, so queued pages on the same domain reuse it instead of
+    re-fetching robots.txt - see issue #437.
+    """
+
     @pytest.mark.asyncio
-    async def test_returns_bool(self):
-        mgr = RobotsTxtManager(make_fetch_fn(content=ROBOTS_BASIC))
-        result = await mgr.can_fetch("https://example.com/", "s1")
-        assert isinstance(result, bool)
+    async def test_5xx_response_is_cached(self):
+        fetch_fn = make_fetch_fn(status=503)
+        mgr = RobotsTxtManager(fetch_fn)
+
+        first = await mgr.can_fetch("https://example.com/page1", "s1")
+        second = await mgr.can_fetch("https://example.com/page2", "s1")
+
+        assert first is False
+        assert second is False
+        assert len(fetch_fn.calls) == 1
+        assert "example.com" in mgr._cache
+
+    @pytest.mark.asyncio
+    async def test_fetch_exception_is_cached(self):
+        calls = []
+
+        async def failing_fetch(url: str, sid: str) -> MockResponse:
+            calls.append((url, sid))
+            raise TimeoutError("timed out")
+
+        mgr = RobotsTxtManager(failing_fetch)
+
+        first = await mgr.can_fetch("https://example.com/page1", "s1")
+        second = await mgr.can_fetch("https://example.com/page2", "s1")
+
+        assert first is False
+        assert second is False
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_404_response_is_cached(self):
+        fetch_fn = make_fetch_fn(status=404)
+        mgr = RobotsTxtManager(fetch_fn)
+
+        await mgr.can_fetch("https://example.com/page1", "s1")
+        await mgr.can_fetch("https://example.com/page2", "s1")
+
+        assert len(fetch_fn.calls) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -230,15 +281,6 @@ class TestGetDelayDirectives:
 
 
 class TestCachingBehaviour:
-    @pytest.mark.asyncio
-    async def test_second_call_same_domain_uses_cache(self):
-        fetch_fn = make_fetch_fn(content=ROBOTS_BASIC)
-        mgr = RobotsTxtManager(fetch_fn)
-
-        await mgr.can_fetch("https://example.com/page1", "s1")
-        await mgr.can_fetch("https://example.com/page2", "s1")
-
-        assert len(fetch_fn.calls) == 1
 
     @pytest.mark.asyncio
     async def test_all_methods_share_cache(self):
@@ -385,6 +427,19 @@ class TestEncoding:
         assert await mgr.can_fetch("https://example.com/private/", "s1") is False
         assert await mgr.can_fetch("https://example.com/public/", "s1") is True
 
+    @pytest.mark.asyncio
+    async def test_leading_byte_order_mark_is_ignored(self):
+        body = b"\xef\xbb\xbf" + ROBOTS_BASIC.encode("utf-8")
+
+        async def fetch_fn(url: str, sid: str) -> MockResponse:
+            return MockResponse(status=200, body=body, encoding="utf-8")
+
+        mgr = RobotsTxtManager(fetch_fn)
+
+        assert await mgr.can_fetch("https://example.com/admin/", "s1") is False
+        assert await mgr.can_fetch("https://example.com/products", "s1") is True
+        c_delay, _ = await mgr.get_delay_directives("https://example.com/", "s1")
+        assert c_delay == 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -393,45 +448,56 @@ class TestEncoding:
 
 
 class TestCacheAndConcurrency:
-    @pytest.mark.asyncio
-    async def test_cached_domain_not_refetched(self):
-        """Once a domain is cached, subsequent calls return the cached parser without fetching."""
-        fetch_count = 0
-
-        async def counting_fetch(url: str, sid: str) -> MockResponse:
-            nonlocal fetch_count
-            fetch_count += 1
-            return MockResponse(status=200, body=ROBOTS_BASIC.encode(), encoding="utf-8")
-
-        mgr = RobotsTxtManager(counting_fetch)
-
-        # First call fetches and caches
-        await mgr.can_fetch("https://example.com/page1", "s1")
-        # Subsequent calls hit the cache
-        for i in range(7):
-            await mgr.can_fetch(f"https://example.com/page{i + 2}", "s1")
-
-        assert fetch_count == 1
 
     @pytest.mark.asyncio
     async def test_concurrent_calls_different_domains_fetch_independently(self):
         fetch_count = 0
+        ready = asyncio.Event()
 
         async def slow_fetch(url: str, sid: str) -> MockResponse:
             nonlocal fetch_count
             fetch_count += 1
-            await asyncio.sleep(0.01)
+            if fetch_count == 3:
+                ready.set()
+            await ready.wait()
             return MockResponse(status=200, body=b"", encoding="utf-8")
 
         mgr = RobotsTxtManager(slow_fetch)
 
-        await asyncio.gather(
+        await asyncio.wait_for(asyncio.gather(
             mgr.can_fetch("https://alpha.com/", "s1"),
             mgr.can_fetch("https://beta.com/", "s1"),
             mgr.can_fetch("https://gamma.com/", "s1"),
-        )
+        ), timeout=10)
 
         assert fetch_count == 3
+
+    @pytest.mark.asyncio
+    async def test_concurrent_calls_same_domain_fetch_once(self):
+        """Concurrent cache misses for one domain share a single robots.txt fetch."""
+        fetch_count = 0
+        call_count = 0
+        ready = asyncio.Event()
+
+        async def slow_fetch(url: str, sid: str) -> MockResponse:
+            nonlocal fetch_count
+            fetch_count += 1
+            await ready.wait()
+            return MockResponse(status=200, body=ROBOTS_BASIC.encode(), encoding="utf-8")
+
+        mgr = RobotsTxtManager(slow_fetch)
+
+        async def can_fetch(index):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 6:
+                ready.set()
+            return await mgr.can_fetch(f"https://example.com/page{index}", "s1")
+
+        results = await asyncio.wait_for(asyncio.gather(*(can_fetch(i) for i in range(6))), timeout=10)
+
+        assert fetch_count == 1
+        assert all(r is True for r in results)
 
     @pytest.mark.asyncio
     async def test_concurrent_calls_consistent_results(self):
@@ -444,26 +510,6 @@ class TestCacheAndConcurrency:
         ])
 
         assert all(r is False for r in results)
-
-    @pytest.mark.asyncio
-    async def test_different_sids_share_cache_after_first_fetch(self):
-        """After the first fetch, all sessions share the cached parser regardless of sid."""
-        fetch_count = 0
-
-        async def counting_fetch(url: str, sid: str) -> MockResponse:
-            nonlocal fetch_count
-            fetch_count += 1
-            return MockResponse(status=200, body=b"", encoding="utf-8")
-
-        mgr = RobotsTxtManager(counting_fetch)
-
-        # First call fetches and caches
-        await mgr.can_fetch("https://example.com/", "s1")
-        # s2 and s3 hit the cache — no additional fetches
-        await mgr.can_fetch("https://example.com/", "s2")
-        await mgr.can_fetch("https://example.com/", "s3")
-
-        assert fetch_count == 1
 
 
 # ---------------------------------------------------------------------------

@@ -2,9 +2,9 @@
 from sys import stderr
 from copy import deepcopy
 from functools import wraps
-from re import sub as re_sub, compile as re_compile
+from re import sub as re_sub, compile as re_compile, DOTALL, IGNORECASE
 from collections import namedtuple
-from shlex import split as shlex_split
+from shlex import split as shlex_split, quote as shlex_quote
 from inspect import signature, Parameter
 from tempfile import mkstemp as make_temp_file
 from argparse import ArgumentParser, SUPPRESS
@@ -22,7 +22,7 @@ from logging import (
 )
 
 from lxml.etree import XPath
-from orjson import loads as json_loads, JSONDecodeError
+from scrapling.core._json import loads as json_loads, JSONDecodeError
 
 from ._shell_signatures import Signatures_map
 from scrapling import __version__
@@ -35,6 +35,7 @@ from scrapling.core._types import (
     Callable,
     Dict,
     Any,
+    Match,
     cast,
     Optional,
     Generator,
@@ -69,18 +70,58 @@ Request = namedtuple(
 )
 
 # Precompiled for the prompt injection sanitizer
-_HIDDEN_XPATH = XPath(
-    './/*[contains(@style,"display:none") or contains(@style,"display: none")'
-    ' or contains(@style,"visibility:hidden") or contains(@style,"visibility: hidden")'
-    ' or contains(@style,"opacity:0") or contains(@style,"opacity: 0")'
-    ' or contains(@style,"font-size:0") or contains(@style,"font-size: 0")'
-    ' or contains(@style,"height:0") or contains(@style,"height: 0")'
-    ' or contains(@style,"width:0") or contains(@style,"width: 0")]'
-    " | .//*[@aria-hidden='true']"
-    " | .//template"
+_HIDDEN_XPATH = XPath(".//*[@style] | .//*[@aria-hidden='true'] | .//slot[@hidden] | .//template")
+_HIDING_DECLARATIONS = frozenset({("display", "none"), ("visibility", "hidden")})
+_ZERO_HIDING_PROPERTIES = frozenset({"opacity", "font-size", "height", "width", "max-height", "max-width"})
+# CSS reads CRLF, CR and FF as a single LF, which ends an unfinished string
+_CSS_NEWLINE_PATTERN = re_compile(r"\r\n?|\f")
+# Escapes, strings and unquoted `url()` tokens are matched first so a `/*`, a quote or a `;` inside them is never
+# read as CSS. An unquoted `url(` runs to the first unescaped `)` even when malformed, as browsers skip a bad url
+_STYLE_TOKEN_PATTERN = re_compile(
+    r"""(\\.)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?"""
+    r"""|(?<![\w-])url\((?![ \t\n]*["'])(?:[^)\\]|\\.?)*\)?|(/\*.*?(?:\*/|\Z))""",
+    DOTALL | IGNORECASE,
 )
+_ZERO_VALUE_PATTERN = re_compile(r"[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?[a-z%]*")
+_IMPORTANT_SUFFIX_PATTERN = re_compile(r"![ \t\n]*important$")
 _ZWC_PATTERN = re_compile(r"[\u200b\u200c\u200d\ufeff\u2060\u180e]")
 _CONTROL_CHARS_PATTERN = re_compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _blank_style_token(match: Match[str]) -> str:
+    """Keep an escape, replace a comment with a space and a string or `url()` with an empty string.
+
+    A comment separates tokens instead of joining them, so `no/**/ne` never reads as `none`,
+    and no hiding value contains a string or a `url()`, so their content can be dropped.
+    """
+    if match.group(1):
+        return match.group(1)
+    return " " if match.group(2) else '""'
+
+
+def _is_hidden_element(element: Any) -> bool:
+    """Check if an element selected by `_HIDDEN_XPATH` is hidden from the page's readers.
+
+    Inline styles are compared declaration by declaration instead of by substring, so a value that
+    only starts with a zero (`opacity:0.95`) or a longer property name (`line-height:0.9`) is kept.
+    """
+    if element.tag == "template" or element.get("aria-hidden") == "true":
+        return True
+    if element.tag == "slot" and element.get("hidden") is not None:
+        return True
+
+    style = _CSS_NEWLINE_PATTERN.sub("\n", element.get("style") or "")
+    style = _STYLE_TOKEN_PATTERN.sub(_blank_style_token, style)
+    for declaration in style.split(";"):
+        prop, _, value = declaration.partition(":")
+        prop = prop.strip(" \t\n").lower()
+        value = _IMPORTANT_SUFFIX_PATTERN.sub("", value.strip(" \t\n").lower()).rstrip(" \t\n")
+        if (prop, value) in _HIDING_DECLARATIONS:
+            return True
+        if prop in _ZERO_HIDING_PROPERTIES and _ZERO_VALUE_PATTERN.fullmatch(value):
+            return True
+
+    return False
 
 
 # Suppress exit on error to handle parsing errors gracefully
@@ -116,9 +157,9 @@ class CurlParser:
         )  # Note: DevTools usually includes this in -H
 
         # Data arguments (prioritizing types common from DevTools)
-        _parser.add_argument("-d", "--data", default=None)
-        _parser.add_argument("--data-raw", default=None)  # Often used by browsers for JSON body
-        _parser.add_argument("--data-binary", default=None)
+        _parser.add_argument("-d", "--data", action="append", default=None)
+        _parser.add_argument("--data-raw", action="append", default=None)  # Often used by browsers for JSON body
+        _parser.add_argument("--data-binary", action="append", default=None)
         # Keep urlencode for completeness, though less common from browser copy/paste
         _parser.add_argument("--data-urlencode", action="append", default=[])
         _parser.add_argument("-G", "--get", action="store_true")  # Use GET and put data in URL
@@ -137,6 +178,7 @@ class CurlParser:
         # Connection/Security
         _parser.add_argument("-k", "--insecure", action="store_true")
         _parser.add_argument("--compressed", action="store_true")  # Very common from browsers
+        _parser.add_argument("-L", "--location", action="store_true")  # Redirects are followed anyway
 
         # Other flags often included but may not map directly to request args
         _parser.add_argument("-i", "--include", action="store_true")
@@ -146,6 +188,58 @@ class CurlParser:
         self.parser: NoExitArgumentParser = _parser
         self._supported_methods = ("get", "post", "put", "delete")
 
+    # bash ANSI-C quoting ($'...'), which DevTools "Copy as cURL" uses for values
+    # with a quote or newline; shlex only knows POSIX quoting. Quoted strings and
+    # escapes are matched too, so a $' inside them stays plain text
+    _ANSI_C_QUOTED = re_compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|\$'((?:[^'\\]|\\.)*)'""", DOTALL)
+    _ANSI_C_ESCAPE = re_compile(r"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|.)", DOTALL)
+    _ANSI_C_CHARS = {
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "e": "\x1b",
+        "E": "\x1b",
+        "a": "\a",
+        "b": "\b",
+        "f": "\f",
+        "v": "\v",
+        "\\": "\\",
+        "'": "'",
+        '"': '"',
+        "?": "?",
+    }
+
+    @classmethod
+    def _decode_ansi_c(cls, text: str) -> str:
+        # Escapes are collected as bytes, so \xHH runs decode as UTF-8 like bash does
+        result = bytearray()
+        position = 0
+        for match in cls._ANSI_C_ESCAPE.finditer(text):
+            result += text[position : match.start()].encode()
+            position = match.end()
+            code: str = match.group(1)
+            if code[0] == "x" and len(code) > 1:
+                result.append(int(code[1:], 16))
+            elif code[0] in "01234567":
+                result.append(int(code, 8) & 0xFF)
+            elif code[0] in "uU" and len(code) > 1:
+                point = int(code[1:], 16)
+                valid = point <= 0x10FFFF and not 0xD800 <= point <= 0xDFFF
+                result += (chr(point) if valid else match.group(0)).encode()
+            else:  # Unknown escapes keep their backslash
+                result += cls._ANSI_C_CHARS.get(code, match.group(0)).encode()
+        result += text[position:].encode()
+        return result.decode(errors="replace")
+
+    @classmethod
+    def _expand_ansi_c_quotes(cls, command: str) -> str:
+        def expand(match) -> str:
+            if match.group(1) is None:
+                return match.group(0)
+            return shlex_quote(cls._decode_ansi_c(match.group(1)))
+
+        return cls._ANSI_C_QUOTED.sub(expand, command)
+
     # --- Main Parsing Logic ---
     def parse(self, curl_command: str) -> Optional[Request]:
         """Parses the curl command string into a structured context for Fetcher."""
@@ -153,7 +247,7 @@ class CurlParser:
         clean_command = curl_command.strip().lstrip("curl").strip().replace("\\\n", " ")
 
         try:
-            tokens = shlex_split(clean_command)  # Split the string using shell-like syntax
+            tokens = shlex_split(self._expand_ansi_c_quotes(clean_command))  # Split the string using shell-like syntax
         except ValueError as e:  # pragma: no cover
             log.error(f"Could not split command line: {e}")
             return None
@@ -194,6 +288,10 @@ class CurlParser:
 
         headers, cookies = _ParseHeaders(parsed_args.header)
 
+        # `-A` only applies when `-H` didn't already set a user agent
+        if parsed_args.user_agent and not any(key.lower() == "user-agent" for key in headers):
+            headers["User-Agent"] = parsed_args.user_agent
+
         if parsed_args.cookie:
             # We are focusing on the string format from DevTools.
             try:
@@ -213,19 +311,19 @@ class CurlParser:
         # Precedence: --data-binary > --data-raw / -d > --data-urlencode
         if parsed_args.data_binary is not None:  # pragma: no cover
             try:
-                data_payload = parsed_args.data_binary.encode("utf-8")
+                data_payload = "&".join(parsed_args.data_binary).encode("utf-8")
                 log.debug("Using data from --data-binary as bytes.")
             except Exception as e:
                 log.warning(
                     f"Could not encode binary data '{parsed_args.data_binary}' as bytes: {e}. Using raw string."
                 )
-                data_payload = parsed_args.data_binary  # Fallback to string
+                data_payload = "&".join(parsed_args.data_binary)  # Fallback to string
 
         elif parsed_args.data_raw is not None:
-            data_payload = parsed_args.data_raw.lstrip("$")
+            data_payload = "&".join(parsed_args.data_raw)
 
         elif parsed_args.data is not None:
-            data_payload = parsed_args.data
+            data_payload = "&".join(parsed_args.data)
 
         elif parsed_args.data_urlencode:  # pragma: no cover
             # Combine and parse urlencoded data
@@ -308,6 +406,9 @@ class CurlParser:
                 return None
 
             request_args = request._asdict()
+            if isinstance(request_args["proxy"], dict):
+                # The fetchers take a single proxy URL, not a per-scheme dict
+                request_args["proxy"] = request_args["proxy"].get("https") or request_args["proxy"].get("http")
             method = request_args.pop("method").strip().lower()
             if method in self._supported_methods:
                 request_args["json"] = request_args.pop("json_data")
@@ -391,24 +492,22 @@ class CustomShell:
             Fetcher as __Fetcher,
             AsyncFetcher as __AsyncFetcher,
             FetcherSession as __FetcherSession,
-            DynamicFetcher as __DynamicFetcher,
-            DynamicSession as __DynamicSession,
-            AsyncDynamicSession as __AsyncDynamicSession,
             StealthyFetcher as __StealthyFetcher,
             StealthySession as __StealthySession,
             AsyncStealthySession as __AsyncStealthySession,
+            RemoteSession as __RemoteSession,
+            AsyncRemoteSession as __AsyncRemoteSession,
         )
 
         self.__InteractiveShellEmbed = __InteractiveShellEmbed
         self.__Fetcher = __Fetcher
         self.__AsyncFetcher = __AsyncFetcher
         self.__FetcherSession = __FetcherSession
-        self.__DynamicFetcher = __DynamicFetcher
-        self.__DynamicSession = __DynamicSession
-        self.__AsyncDynamicSession = __AsyncDynamicSession
         self.__StealthyFetcher = __StealthyFetcher
         self.__StealthySession = __StealthySession
         self.__AsyncStealthySession = __AsyncStealthySession
+        self.__RemoteSession = __RemoteSession
+        self.__AsyncRemoteSession = __AsyncRemoteSession
         self.code = code
         self.page = None
         self.pages = Selectors([])
@@ -445,8 +544,8 @@ class CustomShell:
         return f"""
 -> Available Scrapling objects:
    - Fetcher/AsyncFetcher/FetcherSession
-   - DynamicFetcher/DynamicSession/AsyncDynamicSession
    - StealthyFetcher/StealthySession/AsyncStealthySession
+   - RemoteSession/AsyncRemoteSession
    - Selector
 
 -> Useful shortcuts:
@@ -454,8 +553,7 @@ class CustomShell:
    - {"post":<30} Shortcut for `Fetcher.post`
    - {"put":<30} Shortcut for `Fetcher.put`
    - {"delete":<30} Shortcut for `Fetcher.delete`
-   - {"fetch":<30} Shortcut for `DynamicFetcher.fetch`
-   - {"stealthy_fetch":<30} Shortcut for `StealthyFetcher.fetch`
+   - {"fetch":<30} Shortcut for `StealthyFetcher.fetch`
 
 -> Useful commands
    - {"page / response":<30} The response object of the last page you fetched
@@ -510,8 +608,7 @@ Type 'exit' or press Ctrl+D to exit.
         post = self.create_wrapper(self.__Fetcher.post)
         put = self.create_wrapper(self.__Fetcher.put)
         delete = self.create_wrapper(self.__Fetcher.delete)
-        dynamic_fetch = self.create_wrapper(self.__DynamicFetcher.fetch)
-        stealthy_fetch = self.create_wrapper(self.__StealthyFetcher.fetch, signature_name="stealthy_fetch")
+        fetch = self.create_wrapper(self.__StealthyFetcher.fetch)
         curl2fetcher = self.create_wrapper(self._curl_parser.convert2fetcher, get_signature=False)
 
         # Create the namespace dictionary
@@ -523,13 +620,11 @@ Type 'exit' or press Ctrl+D to exit.
             "Fetcher": self.__Fetcher,
             "AsyncFetcher": self.__AsyncFetcher,
             "FetcherSession": self.__FetcherSession,
-            "DynamicSession": self.__DynamicSession,
-            "AsyncDynamicSession": self.__AsyncDynamicSession,
             "StealthySession": self.__StealthySession,
             "AsyncStealthySession": self.__AsyncStealthySession,
-            "fetch": dynamic_fetch,
-            "DynamicFetcher": self.__DynamicFetcher,
-            "stealthy_fetch": stealthy_fetch,
+            "RemoteSession": self.__RemoteSession,
+            "AsyncRemoteSession": self.__AsyncRemoteSession,
+            "fetch": fetch,
             "StealthyFetcher": self.__StealthyFetcher,
             "Selector": Selector,
             "page": self.page,
@@ -596,7 +691,8 @@ class Convertor:
     def _strip_noise_tags(cls, page: Selector) -> Selector:
         """Return a copy of the Selector with noise tags removed."""
         clean_root = deepcopy(page._root)
-        for element in clean_root.iter(*{"script", "style", "noscript", "svg"}):
+        # Collect first: dropping a match mid-walk sends the iterator into the detached subtree, where it ends
+        for element in list(clean_root.iter(*{"script", "style", "noscript", "svg"})):
             element.drop_tree()
         return Selector(root=clean_root, url=page.url)
 
@@ -604,13 +700,14 @@ class Convertor:
     def _sanitize_for_ai(cls, page: Selector) -> Selector:
         """Strip hidden content that could be used for prompt injection.
 
-        Removes CSS-hidden elements, aria-hidden elements, <template> tags,
+        Removes CSS-hidden elements, hidden slots, aria-hidden elements, <template> tags,
         HTML comments, zero-width Unicode characters, and XML-incompatible
         control characters.
         """
         clean_root = deepcopy(page._root)
         for element in cast(list, _HIDDEN_XPATH(clean_root)):
-            element.drop_tree()
+            if _is_hidden_element(element):
+                element.drop_tree()
         for element in clean_root.iter():
             if element.text:
                 element.text = _CONTROL_CHARS_PATTERN.sub("", _ZWC_PATTERN.sub("", element.text))
@@ -671,15 +768,15 @@ class Convertor:
         elif not filename.endswith((".md", ".html", ".txt")):
             raise ValueError("Unknown file type: filename must end with '.md', '.html', or '.txt'")
         else:
-            with open(filename, "w", encoding=page.encoding) as f:
-                extension = filename.split(".")[-1]
-                f.write(
-                    "".join(
-                        cls._extract_content(
-                            page,
-                            cls._extension_map[extension],
-                            css_selector=css_selector,
-                            main_content_only=main_content_only,
-                        )
-                    )
-                )
+            extension = filename.split(".")[-1]
+            content = cls._extract_content(
+                page,
+                cls._extension_map[extension],
+                css_selector=css_selector,
+                main_content_only=main_content_only,
+            )
+            # Build the whole text before opening the file so a failure can't leave an empty file behind
+            text = ("\n\n" if extension == "md" else "").join(filter(None, content))
+            # Markdown and text are produced by the converter, so they don't depend on the page charset
+            with open(filename, "w", encoding=page.encoding if extension == "html" else "utf-8") as f:
+                f.write(text)

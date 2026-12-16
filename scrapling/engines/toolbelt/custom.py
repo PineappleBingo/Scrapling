@@ -36,7 +36,6 @@ class Response(Selector):
     :param history: List of redirect responses, if any.
     :param meta: Metadata dictionary (e.g., proxy used).
     :param request: Associated spider Request object (set by crawler, in the spiders framework).
-    :param captured_xhr: List of captured XHR/fetch ``Response`` objects. Populated when ``capture_xhr`` is set on a browser session.
     """
 
     def __init__(
@@ -52,6 +51,8 @@ class Response(Selector):
         method: str = "GET",
         history: List | None = None,
         meta: Dict[str, Any] | None = None,
+        *,
+        _log: bool = True,
         **selector_config: Any,
     ):
         if isinstance(content, str):
@@ -59,6 +60,7 @@ class Response(Selector):
 
         adaptive_domain: str = cast(str, selector_config.pop("adaptive_domain", ""))
         self.status = status
+        self.method = method
         self.reason = reason
         self.cookies = cookies
         self.headers = headers
@@ -70,15 +72,14 @@ class Response(Selector):
             encoding=encoding,
             **selector_config,
         )
-        # For easier debugging while working from a Python shell
-        log.info(f"Fetched ({status}) <{method} {url}> (referer: {request_headers.get('referer')})")
+        if _log:
+            log.info(f"Fetched ({status}) <{method} {url}> (referer: {request_headers.get('referer')})")
 
         if meta and not isinstance(meta, dict):
             raise TypeError(f"Response meta should be dictionary but got {type(meta).__name__} instead!")
 
         self.meta: Dict[str, Any] = meta or {}
         self.request: Optional["Request"] = None  # Will be set by crawler
-        self.captured_xhr: List["Response"] = []
 
     @property
     def body(self) -> bytes:
@@ -99,7 +100,7 @@ class Response(Selector):
         page = (cast(Selector, self.css("body").first) or self) if main_content_only else self
         page = Convertor._sanitize_for_ai(Convertor._strip_noise_tags(page))
         pages = [page] if not css_selector else page.css(css_selector)
-        return "".join(Convertor._convert_to_markdown(element.html_content) for element in pages)
+        return "\n\n".join(Convertor._convert_to_markdown(element.html_content) for element in pages)
 
     def follow(
         self,
@@ -111,19 +112,21 @@ class Response(Selector):
         meta: dict[str, Any] | None = None,
         referer_flow: bool = True,
         **kwargs: Any,
-    ) -> Any:
+    ) -> "Request":
         """Create a Request to follow a URL.
 
-        This is a helper method for spiders to easily follow links found in pages.
+        The session id, callback and priority default to the parent request's values.
+        Metadata and session kwargs are not inherited.
+        Following a link after a POST sends a GET unless you pass a different method.
 
-        **IMPORTANT**: The below arguments if left empty, the corresponding value from the previous request will be used. The only exception is `dont_filter`.
+        Referer flow remains enabled by default. Session settings and stored cookies still apply.
 
         :param url: The URL to follow (can be relative, will be joined with current URL)
-        :param sid: The session id to use
-        :param callback: Spider callback method to use
-        :param priority: The priority number to use, the higher the number, the higher priority to be processed first.
+        :param sid: The session id to use, or the parent request's session id when empty.
+        :param callback: Spider callback method to use, or the parent request's callback when None.
+        :param priority: The priority number to use, or the parent request's priority when None. Higher numbers run first.
         :param dont_filter: If this request has been done before, disable the filter to allow it again.
-        :param meta: Additional meta data to included in the request
+        :param meta: Metadata for the new request only.
         :param referer_flow: Enabled by default, set the current response url as referer for the new request url.
         :param kwargs: Additional Request arguments
         :return: Request object ready to be yielded
@@ -133,21 +136,11 @@ class Response(Selector):
         if not self.request or not isinstance(self.request, Request):
             raise TypeError("This response has no request set yet.")
 
-        # Merge original session kwargs with new kwargs (new takes precedence)
-        session_kwargs = {**self.request._session_kwargs, **kwargs}
-
         if referer_flow:
-            # For requests
-            headers = session_kwargs.get("headers", {})
-            headers["referer"] = self.url
-            session_kwargs["headers"] = headers
-
-            # For browsers
-            extra_headers = session_kwargs.get("extra_headers", {})
-            extra_headers["referer"] = self.url
-            session_kwargs["extra_headers"] = extra_headers
-
-            session_kwargs["google_search"] = False
+            for key in ("headers", "extra_headers"):
+                # The engines already filter the ones they are not using later
+                kwargs[key] = {**(kwargs.get(key) or {}), "referer": self.url}
+            kwargs["google_search"] = False
 
         return Request(
             url=self.urljoin(url),
@@ -155,8 +148,8 @@ class Response(Selector):
             callback=callback or self.request.callback,
             priority=priority if priority is not None else self.request.priority,
             dont_filter=dont_filter,
-            meta={**(self.meta or {}), **(meta or {})},
-            **session_kwargs,
+            meta=meta.copy() if meta is not None else None,
+            **kwargs,
         )
 
     def __str__(self) -> str:
@@ -168,7 +161,6 @@ class BaseFetcher:
     huge_tree: bool = True
     adaptive: Optional[bool] = False
     storage: Any = SQLiteStorageSystem
-    keep_cdata: Optional[bool] = False
     storage_args: Optional[Dict] = None
     keep_comments: Optional[bool] = False
     adaptive_domain: str = ""
@@ -176,7 +168,6 @@ class BaseFetcher:
         "huge_tree",
         "adaptive",
         "storage",
-        "keep_cdata",
         "storage_args",
         "keep_comments",
         "adaptive_domain",
@@ -199,7 +190,6 @@ class BaseFetcher:
         return dict(
             huge_tree=cls.huge_tree,
             keep_comments=cls.keep_comments,
-            keep_cdata=cls.keep_cdata,
             adaptive=cls.adaptive,
             storage=cls.storage,
             storage_args=cls.storage_args,
@@ -210,7 +200,7 @@ class BaseFetcher:
     def configure(cls, **kwargs):
         """Set multiple arguments for the parser at once globally
 
-        :param kwargs: The keywords can be any arguments of the following: huge_tree, keep_comments, keep_cdata, adaptive, storage, storage_args, adaptive_domain
+        :param kwargs: The keywords can be any arguments of the following: huge_tree, keep_comments, adaptive, storage, storage_args, adaptive_domain
         """
         for key, value in kwargs.items():
             key = key.strip().lower()
@@ -233,7 +223,6 @@ class BaseFetcher:
         parser_arguments = dict(
             huge_tree=cls.huge_tree,
             keep_comments=cls.keep_comments,
-            keep_cdata=cls.keep_cdata,
             adaptive=cls.adaptive,
             storage=cls.storage,
             storage_args=cls.storage_args,

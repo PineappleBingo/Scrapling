@@ -1,31 +1,29 @@
+from os import getenv
 from time import time
-from re import search as re_search
+from pathlib import Path
 from asyncio import sleep as asyncio_sleep, Lock
 from contextlib import contextmanager, asynccontextmanager, suppress
 
-from playwright.sync_api._generated import Page
-from playwright.sync_api import (
+from playwright_blocker import inject, inject_async
+from patchright.sync_api import Page
+from patchright.sync_api import (
     Frame,
     BrowserContext,
     Response as SyncPlaywrightResponse,
 )
-from playwright.async_api._generated import Page as AsyncPage
-from playwright.async_api import (
+from patchright.async_api import Page as AsyncPage
+from patchright.async_api import (
     Frame as AsyncFrame,
     Response as AsyncPlaywrightResponse,
     BrowserContext as AsyncBrowserContext,
 )
-from playwright._impl._errors import Error as PlaywrightError
 
 from scrapling.parser import Selector
 from scrapling.engines._browsers._page import PageInfo, PagePool
-from scrapling.engines._browsers._validators import validate, PlaywrightConfig, StealthConfig
+from scrapling.engines._browsers._network import NetworkRecorder
+from scrapling.engines._browsers._validators import validate, PlaywrightConfig, StealthConfig, _is_invalid_file_path
 from scrapling.engines._browsers._config_tools import __default_chrome_useragent__, __default_useragent__
-from scrapling.engines.toolbelt.navigation import (
-    construct_proxy_dict,
-    create_intercept_handler,
-    create_async_intercept_handler,
-)
+from scrapling.engines.toolbelt.navigation import construct_proxy_dict, _INTERNAL_REQUESTS
 from scrapling.core._types import (
     Any,
     Awaitable,
@@ -44,6 +42,21 @@ from scrapling.core._types import (
 )
 from scrapling.engines.constants import STEALTH_ARGS, HARMFUL_ARGS, DEFAULT_ARGS
 
+_STATE_DIR = Path(getenv("SCRAPLING_STATE_DIR") or ".scrapling_sessions/").expanduser().resolve()
+
+
+def _state_path(path: str | Path) -> Path:
+    name = Path(path)
+    if name.name != str(path):
+        raise ValueError("State file must be a file name without a path")
+    target = (_STATE_DIR / name).resolve()
+    if not target.is_relative_to(_STATE_DIR):
+        raise ValueError("State file path must stay inside the configured state directory")
+    if name.suffix.lower() != ".json" or target.suffix.lower() != ".json":
+        raise ValueError("State file must have a .json extension")
+    _STATE_DIR.mkdir(parents=True, exist_ok=True)
+    return target
+
 
 class SyncSession:
     _config: "PlaywrightConfig | StealthConfig"
@@ -51,17 +64,32 @@ class SyncSession:
     if TYPE_CHECKING:
         _build_context_with_proxy: Callable[..., Dict[str, Any]]
 
-    def __init__(self, max_pages: int = 1):
+    def __init__(self, max_pages: int = 1, record_requests: bool = False, max_recorded_requests: int = 1000):
         self.max_pages = max_pages
+        self.network = NetworkRecorder(enabled=record_requests, max_requests=max_recorded_requests)
         self.page_pool = PagePool(max_pages)
         self._max_wait_for_page = 60
         self.playwright: Any = None
         self.context: Any = None
         self.browser: Any = None
         self._is_alive = False
+        self._owns_context = True
+        self._block_private_ips = _INTERNAL_REQUESTS == "0"
 
     def start(self) -> None:
         pass
+
+    def save_state(self, path: str | Path) -> None:
+        """Save cookies, local storage and IndexedDB using a .json file name."""
+        if not self._is_alive or self.context is None:
+            raise RuntimeError("Session state requires a started browser session without proxy rotation")
+        self.context.storage_state(path=_state_path(path), indexed_db=True)
+
+    def load_state(self, path: str | Path) -> None:
+        """Restore cookies, local storage and IndexedDB using a .json file name."""
+        if not self._is_alive or self.context is None:
+            raise RuntimeError("Session state requires a started browser session without proxy rotation")
+        self.context.set_storage_state(_state_path(path))
 
     def close_pages(self) -> None:
         """Close every open tab in the session's pool. The next request opens a fresh tab."""
@@ -71,23 +99,27 @@ class SyncSession:
 
     def close(self):  # pragma: no cover
         """Close all resources"""
+        self.network._detach()
         if not self._is_alive:
             return
 
         self.close_pages()
-        if self.context:
-            self.context.close()
+        try:
+            if self.context and self._owns_context:
+                self.context.close()
+        finally:
             self.context = None
-
-        if self.browser:
-            self.browser.close()
-            self.browser = None
-
-        if self.playwright:
-            self.playwright.stop()
-            self.playwright = None  # pyright: ignore
-
-        self._is_alive = False
+            try:
+                if self.browser:
+                    self.browser.close()
+            finally:
+                self.browser = None
+                try:
+                    if self.playwright:
+                        self.playwright.stop()
+                finally:
+                    self.playwright = None
+                    self._is_alive = False
 
     def __enter__(self):
         self.start()
@@ -104,6 +136,7 @@ class SyncSession:
         if config.cookies:  # pragma: no cover
             ctx.add_cookies(config.cookies)
 
+        self.network._attach(ctx)
         return ctx
 
     def _get_page(
@@ -113,6 +146,7 @@ class SyncSession:
         disable_resources: bool,
         blocked_domains: Optional[Set[str]] = None,
         context: Optional[BrowserContext] = None,
+        block_ads: bool = False,
     ) -> PageInfo[Page]:  # pragma: no cover
         """Get a ready page from the pool, or open a new one"""
         page_info = self.page_pool.get_ready_page() if context is None else None
@@ -126,8 +160,13 @@ class SyncSession:
         page.set_default_timeout(timeout)
         page.set_extra_http_headers(extra_headers or {})
         page.unroute_all(behavior="ignoreErrors")
-        if disable_resources or blocked_domains:
-            page.route("**/*", create_intercept_handler(disable_resources, blocked_domains))
+        inject(
+            page,
+            block_ads=block_ads,
+            disable_resources=disable_resources,
+            blocked_domains=blocked_domains,
+            block_private_ips=self._block_private_ips,
+        )
         return cast(PageInfo[Page], page_info)
 
     def get_pool_stats(self) -> Dict[str, int]:
@@ -139,17 +178,30 @@ class SyncSession:
         }
 
     @staticmethod
+    def _snapshot(
+        page: Page, depth: Optional[int] = None, boxes: bool = False, css_selector: Optional[str] = None
+    ) -> str:
+        """Return an AI ARIA snapshot of an existing browser page.
+
+        :param page: The browser page to snapshot.
+        :param depth: Limit the snapshot tree depth. Defaults to no limit.
+        :param boxes: Include element bounding boxes in viewport CSS pixels.
+        :param css_selector: Snapshot one matching element instead of the whole page.
+        """
+        return (page.locator(css_selector) if css_selector else page).aria_snapshot(mode="ai", depth=depth, boxes=boxes)
+
+    @staticmethod
     def _wait_for_networkidle(page: Page | Frame, timeout: Optional[int] = None):
         """Wait for the page to become idle (no network activity) even if there are never-ending requests."""
         try:
             page.wait_for_load_state("networkidle", timeout=timeout)
-        except (PlaywrightError, Exception):
+        except Exception:
             pass
 
     def _wait_for_page_stability(self, page: Page | Frame, load_dom: bool, network_idle: bool):
-        page.wait_for_load_state(state="load")
         if load_dom:
-            page.wait_for_load_state(state="domcontentloaded")
+            page.wait_for_load_state(state="load")
+        page.wait_for_load_state(state="domcontentloaded")
         if network_idle:
             self._wait_for_networkidle(page)
 
@@ -157,15 +209,11 @@ class SyncSession:
     def _create_response_handler(
         page_info: PageInfo[Page],
         response_container: List,
-        xhr_pattern: Optional[str] = None,
-        xhr_container: Optional[List] = None,
     ) -> Callable[[SyncPlaywrightResponse], None]:
-        """Create a response handler that captures the final navigation response and optionally XHR/fetch responses.
+        """Create a response handler that captures the final navigation response.
 
         :param page_info: The PageInfo object containing the page
         :param response_container: A list to store the final response (mutable container)
-        :param xhr_pattern: Optional regex pattern to match XHR/fetch response URLs
-        :param xhr_container: Optional list to store captured XHR/fetch responses
         :return: A callback function for page.on("response", ...)
         """
 
@@ -176,13 +224,6 @@ class SyncSession:
                 and finished_response.request.frame == page_info.page.main_frame
             ):
                 response_container[0] = finished_response
-            elif (
-                xhr_pattern
-                and xhr_container is not None
-                and finished_response.request.resource_type in ("xhr", "fetch")
-                and re_search(xhr_pattern, finished_response.url)
-            ):
-                xhr_container.append(finished_response)
 
         return handle_response
 
@@ -194,6 +235,7 @@ class SyncSession:
         disable_resources: bool,
         proxy: Optional[ProxyType] = None,
         blocked_domains: Optional[Set[str]] = None,
+        block_ads: bool = False,
     ) -> Generator["PageInfo[Page]", None, None]:
         """Acquire a page - either from persistent context or fresh context with proxy."""
         if proxy:
@@ -206,15 +248,18 @@ class SyncSession:
             page_info = None
             try:
                 context = self._initialize_context(self._config, context)
-                page_info = self._get_page(timeout, extra_headers, disable_resources, blocked_domains, context=context)
+                page_info = self._get_page(
+                    timeout, extra_headers, disable_resources, blocked_domains, context=context, block_ads=block_ads
+                )
                 yield page_info
             finally:
                 if page_info is not None:
                     self.page_pool.remove_page(page_info)
+                self.network._detach(context)
                 context.close()
         else:
             # Standard mode: use PagePool with persistent context
-            page_info = self._get_page(timeout, extra_headers, disable_resources, blocked_domains)
+            page_info = self._get_page(timeout, extra_headers, disable_resources, blocked_domains, block_ads=block_ads)
             try:
                 yield page_info
             finally:
@@ -232,18 +277,33 @@ class AsyncSession:
     if TYPE_CHECKING:
         _build_context_with_proxy: Callable[..., Dict[str, Any]]
 
-    def __init__(self, max_pages: int = 1):
+    def __init__(self, max_pages: int = 1, record_requests: bool = False, max_recorded_requests: int = 1000):
         self.max_pages = max_pages
+        self.network = NetworkRecorder(enabled=record_requests, max_requests=max_recorded_requests, asynchronous=True)
         self.page_pool = PagePool(max_pages)
         self._max_wait_for_page = 60
         self.playwright: Any = None
         self.context: Any = None
         self.browser: Any = None
         self._is_alive = False
+        self._owns_context = True
+        self._block_private_ips = _INTERNAL_REQUESTS == "0"
         self._lock = Lock()
 
     async def start(self) -> None:
         pass
+
+    async def save_state(self, path: str | Path) -> None:
+        """Save cookies, local storage and IndexedDB using a .json file name."""
+        if not self._is_alive or self.context is None:
+            raise RuntimeError("Session state requires a started browser session without proxy rotation")
+        await self.context.storage_state(path=_state_path(path), indexed_db=True)
+
+    async def load_state(self, path: str | Path) -> None:
+        """Restore cookies, local storage and IndexedDB using a .json file name."""
+        if not self._is_alive or self.context is None:
+            raise RuntimeError("Session state requires a started browser session without proxy rotation")
+        await self.context.set_storage_state(_state_path(path))
 
     async def close_pages(self) -> None:
         """Close every open tab in the session's pool. The next request opens a fresh tab."""
@@ -253,23 +313,27 @@ class AsyncSession:
 
     async def close(self):
         """Close all resources"""
+        self.network._detach()
         if not self._is_alive:  # pragma: no cover
             return
 
         await self.close_pages()
-        if self.context:
-            await self.context.close()
-            self.context = None  # pyright: ignore
-
-        if self.browser:
-            await self.browser.close()
-            self.browser = None
-
-        if self.playwright:
-            await self.playwright.stop()
-            self.playwright = None  # pyright: ignore
-
-        self._is_alive = False
+        try:
+            if self.context and self._owns_context:
+                await self.context.close()
+        finally:
+            self.context = None
+            try:
+                if self.browser:
+                    await self.browser.close()
+            finally:
+                self.browser = None
+                try:
+                    if self.playwright:
+                        await self.playwright.stop()
+                finally:
+                    self.playwright = None
+                    self._is_alive = False
 
     async def __aenter__(self):
         await self.start()
@@ -288,6 +352,7 @@ class AsyncSession:
         if config.cookies:  # pragma: no cover
             await ctx.add_cookies(config.cookies)
 
+        self.network._attach(ctx)
         return ctx
 
     async def _get_page(
@@ -297,6 +362,7 @@ class AsyncSession:
         disable_resources: bool,
         blocked_domains: Optional[Set[str]] = None,
         context: Optional[AsyncBrowserContext] = None,
+        block_ads: bool = False,
     ) -> PageInfo[AsyncPage]:  # pragma: no cover
         """Get a ready page from the pool, or open a new one"""
         ctx = context if context is not None else self.context
@@ -326,8 +392,13 @@ class AsyncSession:
             page.set_default_timeout(timeout)
             await page.set_extra_http_headers(extra_headers or {})
             await page.unroute_all(behavior="ignoreErrors")
-            if disable_resources or blocked_domains:
-                await page.route("**/*", create_async_intercept_handler(disable_resources, blocked_domains))
+            await inject_async(
+                page,
+                block_ads=block_ads,
+                disable_resources=disable_resources,
+                blocked_domains=blocked_domains,
+                block_private_ips=self._block_private_ips,
+            )
             return cast(PageInfo[AsyncPage], page_info)
 
     def get_pool_stats(self) -> Dict[str, int]:
@@ -339,17 +410,32 @@ class AsyncSession:
         }
 
     @staticmethod
+    async def _snapshot(
+        page: AsyncPage, depth: Optional[int] = None, boxes: bool = False, css_selector: Optional[str] = None
+    ) -> str:
+        """Return an AI ARIA snapshot of an existing browser page.
+
+        :param page: The browser page to snapshot.
+        :param depth: Limit the snapshot tree depth. Defaults to no limit.
+        :param boxes: Include element bounding boxes in viewport CSS pixels.
+        :param css_selector: Snapshot one matching element instead of the whole page.
+        """
+        return await (page.locator(css_selector) if css_selector else page).aria_snapshot(
+            mode="ai", depth=depth, boxes=boxes
+        )
+
+    @staticmethod
     async def _wait_for_networkidle(page: AsyncPage | AsyncFrame, timeout: Optional[int] = None):
         """Wait for the page to become idle (no network activity) even if there are never-ending requests."""
         try:
             await page.wait_for_load_state("networkidle", timeout=timeout)
-        except (PlaywrightError, Exception):
+        except Exception:
             pass
 
     async def _wait_for_page_stability(self, page: AsyncPage | AsyncFrame, load_dom: bool, network_idle: bool):
-        await page.wait_for_load_state(state="load")
         if load_dom:
-            await page.wait_for_load_state(state="domcontentloaded")
+            await page.wait_for_load_state(state="load")
+        await page.wait_for_load_state(state="domcontentloaded")
         if network_idle:
             await self._wait_for_networkidle(page)
 
@@ -357,15 +443,11 @@ class AsyncSession:
     def _create_response_handler(
         page_info: PageInfo[AsyncPage],
         response_container: List,
-        xhr_pattern: Optional[str] = None,
-        xhr_container: Optional[List] = None,
     ) -> Callable[[AsyncPlaywrightResponse], Awaitable[None]]:
-        """Create an async response handler that captures the final navigation response and optionally XHR/fetch responses.
+        """Create an async response handler that captures the final navigation response.
 
         :param page_info: The PageInfo object containing the page
         :param response_container: A list to store the final response (mutable container)
-        :param xhr_pattern: Optional regex pattern to match XHR/fetch response URLs
-        :param xhr_container: Optional list to store captured XHR/fetch responses
         :return: A callback function for page.on("response", ...)
         """
 
@@ -376,13 +458,6 @@ class AsyncSession:
                 and finished_response.request.frame == page_info.page.main_frame
             ):
                 response_container[0] = finished_response
-            elif (
-                xhr_pattern
-                and xhr_container is not None
-                and finished_response.request.resource_type in ("xhr", "fetch")
-                and re_search(xhr_pattern, finished_response.url)
-            ):
-                xhr_container.append(finished_response)
 
         return handle_response
 
@@ -394,6 +469,7 @@ class AsyncSession:
         disable_resources: bool,
         proxy: Optional[ProxyType] = None,
         blocked_domains: Optional[Set[str]] = None,
+        block_ads: bool = False,
     ) -> AsyncGenerator["PageInfo[AsyncPage]", None]:
         """Acquire a page - either from persistent context or fresh context with proxy."""
         if proxy:
@@ -407,16 +483,19 @@ class AsyncSession:
             try:
                 context = await self._initialize_context(self._config, context)
                 page_info = await self._get_page(
-                    timeout, extra_headers, disable_resources, blocked_domains, context=context
+                    timeout, extra_headers, disable_resources, blocked_domains, context=context, block_ads=block_ads
                 )
                 yield page_info
             finally:
                 if page_info is not None:
                     self.page_pool.remove_page(page_info)
+                self.network._detach(context)
                 await context.close()
         else:
             # Standard mode: use PagePool with persistent context
-            page_info = await self._get_page(timeout, extra_headers, disable_resources, blocked_domains)
+            page_info = await self._get_page(
+                timeout, extra_headers, disable_resources, blocked_domains, block_ads=block_ads
+            )
             try:
                 yield page_info
             finally:
@@ -456,7 +535,7 @@ class BaseSessionMixin:
 
         return config
 
-    def __generate_options__(self, extra_flags: Tuple | None = None) -> None:
+    def __generate_context_options__(self) -> None:
         config: PlaywrightConfig | StealthConfig = self._config
         self._context_options.update(
             {
@@ -465,9 +544,6 @@ class BaseSessionMixin:
                 "extra_http_headers": config.extra_headers,
             }
         )
-        if config.locale and config.cdp_url:
-            # Launch flags can't be set on remote browsers, so the detectable context option is the best effort left
-            self._context_options["locale"] = config.locale
         # The default useragent in the headful is always correct now in the current versions of Playwright
         if config.useragent:
             self._context_options["user_agent"] = config.useragent
@@ -476,45 +552,30 @@ class BaseSessionMixin:
                 __default_chrome_useragent__ if config.real_chrome else __default_useragent__
             )
 
-        if not config.cdp_url:
-            flags = self._browser_options["args"]
-            if config.extra_flags or extra_flags:
-                flags = list(set(tuple(flags) + tuple(config.extra_flags or extra_flags or ())))
-
-            if config.dns_over_https:
-                doh_flag = "--dns-over-https-templates=https://cloudflare-dns.com/dns-query"
-                if isinstance(flags, list):
-                    flags.append(doh_flag)
-                else:
-                    flags = list(flags) + [doh_flag]
-
-            if config.locale:
-                # The context `locale` option patches the main thread only, so Web Workers keep the browser's real
-                # language and WAFs like Cloudflare flag the mismatch. Launch flags set it browser-wide instead,
-                # so workers, `Intl`, and the `Accept-Language` header all follow natively.
-                base_lang = config.locale.split("-")[0].lower()
-                accept_lang = f"{config.locale},{base_lang}" if base_lang != config.locale.lower() else config.locale
-                flags = (flags if isinstance(flags, list) else list(flags)) + [
-                    f"--lang={config.locale}",
-                    f"--accept-lang={accept_lang}",
-                ]
-
-            self._browser_options.update(
-                {
-                    "args": flags,
-                    "headless": config.headless,
-                    "channel": "chrome" if config.real_chrome else "chromium",
-                }
-            )
-            if config.executable_path:
-                self._browser_options["executable_path"] = config.executable_path
-
-            self._user_data_dir = config.user_data_dir
-        else:
-            self._browser_options = {}
-
         if config.additional_args:
             self._context_options.update(config.additional_args)
+            self._context_options.pop("executable_path", None)
+
+    def __generate_options__(self, extra_flags: Tuple | None = None) -> None:
+        self.__generate_context_options__()
+        config = self._config
+        flags = self._browser_options["args"]
+        if config.extra_flags or extra_flags:
+            flags = list(set(tuple(flags) + tuple(extra_flags or ()) + tuple(config.extra_flags or ())))
+        if config.dns_over_https:
+            flags = list(flags) + ["--dns-over-https-templates=https://cloudflare-dns.com/dns-query"]
+        if config.locale:
+            base_lang = config.locale.split("-")[0].lower()
+            accept_lang = f"{config.locale},{base_lang}" if base_lang != config.locale.lower() else config.locale
+            flags = list(flags) + [f"--lang={config.locale}", f"--accept-lang={accept_lang}"]
+        self._browser_options.update(
+            {"args": flags, "headless": config.headless, "channel": "chrome" if config.real_chrome else "chromium"}
+        )
+        if executable_path := getenv("SCRAPLING_EXECUTABLE_PATH"):
+            if error := _is_invalid_file_path(executable_path, "Browser executable"):
+                raise ValueError(error)
+            self._browser_options["executable_path"] = executable_path
+        self._user_data_dir = config.user_data_dir
 
     def _build_context_with_proxy(self, proxy: Optional[ProxyType] = None) -> Dict[str, Any]:
         """
@@ -533,15 +594,11 @@ class BaseSessionMixin:
         return context_options
 
 
-class DynamicSessionMixin(BaseSessionMixin):
-    def __validate__(self, **params):
-        self._config = self.__validate_routine__(params, model=PlaywrightConfig)
-        self.__generate_options__()
-
-
 class StealthySessionMixin(BaseSessionMixin):
+    _config_class: type[StealthConfig] = StealthConfig
+
     def __validate__(self, **params):
-        self._config = self.__validate_routine__(params, model=StealthConfig)
+        self._config = self.__validate_routine__(params, model=self._config_class)
         self._context_options.update(
             {
                 "is_mobile": False,
@@ -558,25 +615,14 @@ class StealthySessionMixin(BaseSessionMixin):
 
     def __generate_stealth_options(self) -> None:
         config = cast(StealthConfig, self._config)
-        flags: Tuple[str, ...] = tuple()
-        if not config.cdp_url:
-            flags = tuple(DEFAULT_ARGS) + tuple(STEALTH_ARGS)
-
-            if config.block_webrtc:
-                flags += (
-                    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-                    "--force-webrtc-ip-handling-policy",  # Ensures the policy is enforced
-                )
-            if not config.allow_webgl:
-                flags += (
-                    "--disable-webgl",
-                    "--disable-webgl-image-chromium",
-                    "--disable-webgl2",
-                )
-            if config.hide_canvas:
-                flags += ("--fingerprinting-canvas-image-data-noise",)
-
-        super(StealthySessionMixin, self).__generate_options__(flags)
+        flags = tuple(DEFAULT_ARGS) + tuple(STEALTH_ARGS)
+        if config.block_webrtc:
+            flags += ("--webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy")
+        if not config.allow_webgl:
+            flags += ("--disable-webgl", "--disable-webgl-image-chromium", "--disable-webgl2")
+        if config.hide_canvas:
+            flags += ("--fingerprinting-canvas-image-data-noise",)
+        self.__generate_options__(flags)
 
     @staticmethod
     def _detect_cloudflare(page_content: str) -> str | None:

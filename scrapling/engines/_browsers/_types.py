@@ -1,5 +1,3 @@
-from io import BytesIO
-
 from curl_cffi.requests import (
     ProxySpec,
     CookieTypes,
@@ -56,17 +54,19 @@ class GetRequestParams(RequestsSession, total=False):
 
 # Types for POST/PUT/DELETE request method parameters
 class DataRequestParams(GetRequestParams, total=False):
-    data: Optional[Dict[str, str] | List[Tuple] | str | BytesIO | bytes]
+    data: Optional[Dict[str, str] | List[Tuple] | str | bytes]
+    content: Optional[str | bytes | bytearray]
     json: Optional[Dict | List]
 
 
 # Types for browser session
-class PlaywrightSession(TypedDict, total=False):
+class _BrowserSession(TypedDict, total=False):
     max_pages: int
     headless: bool
     disable_resources: bool
     network_idle: bool
     load_dom: bool
+    pierce_shadow: bool
     wait_selector: Optional[str]
     wait_selector_state: SelectorWaitStates
     cookies: Sequence[SetCookieParam] | None
@@ -84,21 +84,24 @@ class PlaywrightSession(TypedDict, total=False):
     selector_config: Optional[Dict]
     additional_args: Optional[Dict]
     locale: Optional[str]
-    real_chrome: bool
-    cdp_url: Optional[str]
     useragent: Optional[str]
     extra_flags: Optional[List[str]]
     blocked_domains: Optional[Set[str]]
     block_ads: bool
     retries: int
     retry_delay: int | float
-    capture_xhr: str | None
-    executable_path: Optional[str]
+    record_requests: bool
+    max_recorded_requests: int
     dns_over_https: bool
+
+
+class PlaywrightSession(_BrowserSession, total=False):
+    real_chrome: bool
 
 
 class PlaywrightFetchParams(TypedDict, total=False):
     load_dom: bool
+    pierce_shadow: bool
     wait: int | float
     network_idle: bool
     google_search: bool
@@ -114,11 +117,19 @@ class PlaywrightFetchParams(TypedDict, total=False):
     proxy: Optional[str | Dict[str, str]]
 
 
-class StealthSession(PlaywrightSession, total=False):
+class _StealthOptions(TypedDict, total=False):
     allow_webgl: bool
     hide_canvas: bool
     block_webrtc: bool
     solve_cloudflare: bool
+
+
+class StealthSession(PlaywrightSession, _StealthOptions, total=False):
+    pass
+
+
+class RemoteSessionParams(_BrowserSession, _StealthOptions, total=False):
+    pass
 
 
 class StealthFetchParams(PlaywrightFetchParams, total=False):

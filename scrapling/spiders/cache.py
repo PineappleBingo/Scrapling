@@ -1,7 +1,8 @@
 from base64 import b64encode, b64decode
 from pathlib import Path
+from uuid import uuid4
 
-import orjson
+from scrapling.core._json import dumps, loads
 import anyio
 from anyio import Path as AsyncPath
 
@@ -26,7 +27,7 @@ class ResponseCacheManager:
 
         try:
             async with await anyio.open_file(path, "rb") as f:
-                data: Dict[str, Any] = orjson.loads(await f.read())
+                data: Dict[str, Any] = loads(await f.read())
 
             # Browser-engine cookies are cached as a JSON array (see `put`) and come back
             # as a `list`; restore the `tuple` shape `Response` expects. Static-engine
@@ -53,10 +54,10 @@ class ResponseCacheManager:
 
     async def put(self, fingerprint: bytes, response: Response, method: str = "GET") -> None:
         await self._cache_dir.mkdir(parents=True, exist_ok=True)
-        temp_path = self._cache_path(fingerprint).with_suffix(".tmp")
+        temp_path = self._cache_dir / f"{fingerprint.hex()}.{uuid4().hex}.tmp"
 
         try:
-            serialized = orjson.dumps(
+            serialized = dumps(
                 {
                     "url": response.url,
                     "content": b64encode(response.body).decode("ascii"),
